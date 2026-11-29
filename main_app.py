@@ -5,6 +5,8 @@ import uuid
 import secrets
 import hashlib
 import re
+import threading
+from functools import wraps
 from copy import deepcopy
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -23,7 +25,7 @@ USERS_DB_PATH = APP_DATA_DIR / "users.json"
 SESSIONS_DB_PATH = APP_DATA_DIR / "sessions.json"
 ACTIVITY_LOG_PATH = APP_DATA_DIR / "activity_log.json"
 USER_DATA_DIR = APP_DATA_DIR / "users"
-SESSION_EXPIRE_HOURS = int(os.environ.get("SESSION_EXPIRE_HOURS", "720"))  # keep login unless browser is closed; default 30 days
+SESSION_EXPIRE_HOURS = max(1, int(os.environ.get("SESSION_EXPIRE_HOURS", "1")))  # idle hours; Railway Variables may override
 
 APP_DATA_DIR.mkdir(parents=True, exist_ok=True)
 USER_DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -140,6 +142,19 @@ def sanitize_filename(text: str, max_len: int = 40) -> str:
     return text[:max_len] if text else "untitled"
 
 
+def browser_state_secret():
+    configured = os.environ.get("CLINICAL_BROWSER_STATE_SECRET", "").strip()
+    if configured:
+        return configured
+    path = APP_DATA_DIR / "browser_state_secret.txt"
+    try:
+        with path.open("x", encoding="utf-8") as f:
+            f.write(secrets.token_hex(32))
+    except FileExistsError:
+        pass
+    return path.read_text(encoding="utf-8").strip()
+
+
 def empty_case_form():
     return "", "", "", ""
 
@@ -153,11 +168,11 @@ def empty_stage2():
 
 
 def empty_weekly():
-    return "", "", "", "", "", ""
+    return "", "", "", "", "", "", ""
 
 
 def empty_discharge():
-    return "", "", ""
+    return "", "", "", ""
 
 
 def empty_or():
@@ -211,6 +226,7 @@ def default_case_record(mrn: str, name: str, age: str, sex: str) -> dict:
         },
         "weekly": {
             "week_range": "",
+            "timeline": "",
             "assessment": "",
             "lab": "",
             "exam_results": "",
@@ -220,6 +236,7 @@ def default_case_record(mrn: str, name: str, age: str, sex: str) -> dict:
         "discharge": {
             "weekly": "",
             "final_events": "",
+            "discharge_date": "",
             "output": "",
         },
         "or_briefing": {
@@ -275,7 +292,12 @@ def load_sessions_db() -> dict:
 
 
 def save_sessions_db(db: dict) -> None:
-    SESSIONS_DB_PATH.write_text(json.dumps(db, ensure_ascii=False, indent=2), encoding="utf-8")
+    temp_path = SESSIONS_DB_PATH.with_name(f".sessions-{uuid.uuid4().hex}.tmp")
+    try:
+        temp_path.write_text(json.dumps(db, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(temp_path, SESSIONS_DB_PATH)
+    finally:
+        temp_path.unlink(missing_ok=True)
 
 
 def load_activity_db() -> dict:
@@ -341,6 +363,18 @@ def generate_temp_password(length: int = 10) -> str:
     return "".join(secrets.choice(alphabet) for _ in range(length))
 
 
+_SESSION_LOCK = threading.RLock()
+
+
+def session_locked(fn):
+    @wraps(fn)
+    def wrapped(*args, **kwargs):
+        with _SESSION_LOCK:
+            return fn(*args, **kwargs)
+    return wrapped
+
+
+@session_locked
 def create_session(username: str) -> str:
     token = secrets.token_urlsafe(32)
     db = load_sessions_db()
@@ -358,7 +392,8 @@ def create_session(username: str) -> str:
     return token
 
 
-def validate_session(username: str, token: str) -> bool:
+@session_locked
+def validate_session(username: str, token: str, touch: bool = True) -> bool:
     username = (username or "").strip()
     token = (token or "").strip()
     if not username or not token:
@@ -383,14 +418,17 @@ def validate_session(username: str, token: str) -> bool:
     db["sessions"] = kept_sessions
     for session in db.get("sessions", []):
         if session.get("username") == username and secrets.compare_digest(session.get("token", ""), token):
-            session["updated_at"] = now_iso()
-            save_sessions_db(db)
+            if touch:
+                session["updated_at"] = now_iso()
+            if touch or changed:
+                save_sessions_db(db)
             return True
     if changed:
         save_sessions_db(db)
     return False
 
 
+@session_locked
 def delete_session(username: str, token: str = "") -> None:
     username = (username or "").strip()
     token = (token or "").strip()
@@ -1219,6 +1257,61 @@ def patient_summary_md(case: dict | None) -> str:
 
 
 
+def session_identity(payload):
+    if not isinstance(payload, dict):
+        return "", ""
+    return str(payload.get("username") or ""), str(payload.get("session_token") or "")
+
+
+def guarded(fn, workspace=False):
+    def call(payload, current_username, *args):
+        username, token = session_identity(payload)
+        if not current_username or current_username != username or not validate_session(username, token):
+            raise gr.Error("登入已失效或伺服器已重啟。請先複製尚未儲存的內容，再重新整理頁面或登入。")
+        if not is_admin_user(username) and not get_user_record(username):
+            raise gr.Error("帳號已失效，請重新登入。")
+        if workspace:
+            target = args[0] if args else ""
+            if not target or (target != username and not is_admin_user(username)):
+                raise gr.Error("請先登入或選擇要查看的使用者。")
+            return fn(*args)
+        return fn(username, *args)
+    return call
+
+
+def session_notice(payload, current_username):
+    username, token = session_identity(payload)
+    if not username and not current_username:
+        return ""
+    if not current_username or current_username != username or not validate_session(username, token, touch=False):
+        return "**登入已失效或伺服器已重啟。請先複製尚未儲存的內容，再重新整理頁面或登入。**"
+    for session in user_sessions(username):
+        if secrets.compare_digest(session.get("token", ""), token):
+            try:
+                remaining = timedelta(hours=SESSION_EXPIRE_HOURS) - (datetime.now() - datetime.fromisoformat(session["updated_at"]))
+                if remaining.total_seconds() <= 300:
+                    return "**登入即將到期（約 5 分鐘內）。請儲存 Workspace 或按延長登入。**"
+            except (ValueError, KeyError):
+                pass
+            break
+    return f"登入有效；閒置期限 {SESSION_EXPIRE_HOURS} 小時（儲存、生成等操作會重新計時）。"
+
+
+def check_session_timer(payload, current_username, previous_notice):
+    notice = session_notice(payload, current_username)
+    expired = "登入已失效" in notice or not notice
+    if notice != previous_notice and (expired or "即將到期" in notice) and notice:
+        gr.Warning(notice.replace("**", ""))
+    return notice, gr.update(active=not expired)
+
+
+def renew_login(payload, current_username):
+    username, token = session_identity(payload)
+    if current_username and current_username == username and validate_session(username, token):
+        return f"已延長登入；閒置期限重新計算 {SESSION_EXPIRE_HOURS} 小時。"
+    return session_notice(payload, current_username)
+
+
 def require_user(username: str) -> str:
     username = (username or "").strip()
     if not username:
@@ -1409,6 +1502,7 @@ CRITICAL PRESENT ILLNESS WRITING RULES
 - Extra recent pre-admission history MUST be placed according to its actual date/time if date/time is provided. Do not force it to the end if its date is earlier than another event.
 - Consultation notes may include multiple consult records; each consult must be included when clinically relevant, with the consultation date/time and consulted specialty/department preserved when available.
 - Consultation records must be integrated in chronological order with the rest of the Present illness, not grouped randomly.
+- If an emergency department consultation is documented (in ER notes or consultation records), explicitly describe EACH consulted specialty in Present illness with natural wording such as "The XX department was consulted, and ..." or "XX was consulted in the emergency department and recommended ...". Include the date/time, reason, findings and recommendations only when documented; do not invent them. Do not describe a non-ER consultation as an ER consultation. Do not merely imply a consultation occurred.
 - Extra recent pre-admission history should be integrated into the LATE PART of Present illness because it represents events closest to this admission.
 - Integrate all available timeline information into one flowing narrative paragraph or short paragraphs.
 - More recent events should be described in greater detail.
@@ -1549,8 +1643,8 @@ RULES:
 - Prefer most recent lab values
 
 【Assessment】
-- MUST be IDENTICAL to Tentative Diagnosis
-- Copy the same diagnosis lines exactly with the same grouping
+- MUST reproduce the ENTIRE Tentative Diagnosis section's diagnosis list verbatim, including both 【Actives】 and 【Underlyings】 headings, all diagnosis lines, prefixes, details and order.
+- Write the full list again, even though it is identical. NEVER output "Same as Tentative Diagnosis", "as above", a cross-reference, or an abbreviated list.
 - NO wording changes
 
 【Plan】
@@ -1582,7 +1676,7 @@ STRICT RULES:
 - Do NOT include events before admission unless they are required as very brief context.
 - The output MUST be cumulative: include clinically important content from Previous weekly summary and then add this week's new assessment, lab, and examination results.
 - Previous weekly content may be condensed, but clinically important diagnoses, treatments, complications, and trend changes must be preserved.
-- Sort the whole clinical course chronologically: earliest inpatient events first, most recent events last.
+- Sort the whole clinical course chronologically: earliest inpatient events first, most recent events last. Integrate the explicitly provided current week timeline with previous weekly events, assessment, lab and examination results; preserve documented dates, do not invent dates, and do not duplicate events.
 - If a week/date range is provided, use it to identify which data belongs to the current week.
 - If current-week data includes older/background information, integrate it only when clinically relevant and avoid presenting it as a new event.
 - If timing is unclear, write "Timing unclear" rather than inventing a date.
@@ -1590,10 +1684,11 @@ STRICT RULES:
 
 INPUT SECTIONS:
 1. Week/date range
-2. Current week assessment
-3. Current week lab
-4. Current week examination results
-5. Previous weekly summary
+2. Current week timeline
+3. Current week assessment
+4. Current week lab
+5. Current week examination results
+6. Previous weekly summary
 
 TASK:
 Generate TWO versions:
@@ -1609,11 +1704,12 @@ Format:
 [Coverage]
 - Week/date range: ...
 
-[Chronological Clinical Course]
-- earliest inpatient event / prior weekly event
-- subsequent event
-- this week's new event
-- most recent status
+[Timeline / Chronological Clinical Course]
+- YYYY/MM/DD: earliest inpatient event / prior weekly event
+- YYYY/MM/DD: subsequent event
+- YYYY/MM/DD: this week's new event
+- YYYY/MM/DD: most recent status
+Use only documented date precision (e.g., MM/DD if year is unknown); use Timing unclear for undated events.
 
 [Assessment]
 - concise problem-based assessment, integrating previous and current week
@@ -1669,6 +1765,7 @@ FORMAT:
     - complications
 - No bullet points
 - No extra sections
+- Use the explicit Discharge date as the source of truth. Do not infer the date from other notes. Do not write a final standalone discharge-date sentence; the application appends it after generation.
 
 STYLE:
 - Professional clinical English
@@ -1884,8 +1981,8 @@ def load_selected_case(username, case_id):
         patient_summary_md(case),
         s1["chief_complaint"], s1["admission_purpose"], s1["history_text"], s1.get("outpatient_notes", ""), s1.get("emergency_notes", ""), s1.get("consult_notes", ""), s1["labs"], s1.get("timeline_output", ""), s1.get("checklist_output", s1.get("output", "")),
         s2["chief_complaint"], s2["admission_purpose"], s2["history_text"], s2.get("outpatient_notes", ""), s2.get("emergency_notes", ""), s2.get("consult_notes", ""), s2.get("timeline_text", ""), s2["labs"], s2["additional_history"], s2["pe_findings"], s2["extra_data"], s2.get("admission_date", ""), s2.get("diagnosis", ""), s2["output"],
-        weekly.get("week_range", ""), weekly.get("assessment", weekly.get("events", "")), weekly.get("lab", ""), weekly.get("exam_results", ""), weekly.get("previous_weekly", ""), weekly.get("output", ""),
-        auto_discharge_weekly, discharge["final_events"], discharge["output"],
+        weekly.get("week_range", ""), weekly.get("timeline", ""), weekly.get("assessment", weekly.get("events", "")), weekly.get("lab", ""), weekly.get("exam_results", ""), weekly.get("previous_weekly", ""), weekly.get("output", ""),
+        auto_discharge_weekly, discharge["final_events"], discharge.get("discharge_date", ""), discharge["output"],
         auto_or_history, orb["meds"], orb["surgery"], orb["extra"], orb["output"],
         handoff.get("problem", ""), handoff.get("assessment", ""), handoff.get("plan", ""), handoff.get("output", ""),
         f"已載入 case：{case['mrn']} / {case['name']}",
@@ -1958,8 +2055,8 @@ def save_workspace(
     case_id,
     chief1, purpose1, history1, outpatient1, emergency1, consult1, labs1, timeline1, checklist1,
     chief2, purpose2, history2, outpatient2, emergency2, consult2, timeline2, labs2, add_hist, pe2, extra2, admission_date2, diagnosis2, output2,
-    weekly_week_range, weekly_assessment, weekly_lab, weekly_exam, weekly_prev, weekly_out,
-    discharge_weekly, discharge_events, discharge_out,
+    weekly_week_range, weekly_timeline, weekly_assessment, weekly_lab, weekly_exam, weekly_prev, weekly_out,
+    discharge_weekly, discharge_events, discharge_date_box, discharge_out,
     or_history, or_meds, or_surgery, or_extra, or_out,
     handoff_problem, handoff_assessment, handoff_plan, handoff_out,
 ):
@@ -2002,6 +2099,7 @@ def save_workspace(
             }),
             c["weekly"].update({
                 "week_range": weekly_week_range,
+                "timeline": weekly_timeline,
                 "assessment": weekly_assessment,
                 "lab": weekly_lab,
                 "exam_results": weekly_exam,
@@ -2011,6 +2109,7 @@ def save_workspace(
             c["discharge"].update({
                 "weekly": discharge_weekly,
                 "final_events": discharge_events,
+                "discharge_date": discharge_date_box,
                 "output": discharge_out,
             }),
             c["or_briefing"].update({
@@ -2091,6 +2190,22 @@ Labs / imaging:
         ),
     )
     return timeline_output, checklist_output, patient_summary_md(updated)
+
+
+def repeat_tentative_diagnosis(result, active, underlying):
+    # The user needs the actual diagnosis list, not a reference to section nine.
+    tentative = re.search(r"(?im)^\s*(?:九[.、．]\s*臆斷[^\n]*|【?Tentative Diagnosis】?)\s*\n(.*?)(?=^\s*十[.、．]\s*醫療需求|^\s*【Subjective】|\Z)", result, flags=re.S)
+    body = tentative.group(1).strip() if tentative else ""
+    if not body or not re.search(r"(?im)^\s*[【\[]Actives?[】\]]", body) or not re.search(r"(?im)^\s*[【\[]Underlyings?[】\]]", body):
+        body = f"【Actives】\n{active}\n\n【Underlyings】\n{underlying}"
+    pattern = r"(?im)^\s*(?:【Assessment】|\[Assessment\]|Assessment:?)\s*\n.*?(?=^\s*(?:【Plan】|\[Plan\]|Plan:?)\s*(?:\n|$)|\Z)"
+    replacement = "\n\n【Assessment】\n" + body + "\n\n"
+    if re.search(pattern, result, re.S):
+        return re.sub(pattern, lambda _: replacement, result, count=1, flags=re.S).strip()
+    plan = re.search(r"(?im)^\s*(?:【Plan】|\[Plan\]|Plan:?)\s*(?:\n|$)", result)
+    if plan:
+        return result[:plan.start()].rstrip() + replacement + result[plan.start():].lstrip()
+    return result.rstrip() + replacement.rstrip()
 
 
 def admission_stage2(username, case_id, chief_complaint, admission_purpose, history_text, outpatient_notes, emergency_notes, consult_notes, timeline_text, labs, additional_history, pe_findings, extra_data, admission_date, diagnosis_text):
@@ -2176,6 +2291,7 @@ Manual diagnosis seed / editable diagnosis:
 {forced_admission_date if forced_admission_date else "UNKNOWN DATE"}
 """
     result = ask_model(STAGE2_PROMPT, user_input)
+    result = repeat_tentative_diagnosis(result, forced_active_dx, forced_underlying_dx)
 
     updated = update_case(
         username,
@@ -2232,11 +2348,14 @@ Plan:
     return result, patient_summary_md(updated)
 
 
-def weekly_summary(username, case_id, week_range, assessment, lab, exam_results, previous_weekly):
+def weekly_summary(username, case_id, week_range, timeline, assessment, lab, exam_results, previous_weekly):
     case = require_case(username, case_id)
     user_input = f"""
 Week/date range:
 {week_range}
+
+Current week timeline (documented inpatient events):
+{timeline}
 
 Current week assessment:
 {assessment}
@@ -2258,6 +2377,7 @@ Previous weekly summary (if any):
         lambda c: c["weekly"].update(
             {
                 "week_range": week_range,
+                "timeline": timeline,
                 "assessment": assessment,
                 "lab": lab,
                 "exam_results": exam_results,
@@ -2269,16 +2389,29 @@ Previous weekly summary (if any):
     return result, patient_summary_md(updated), result
 
 
-def discharge_note(username, case_id, weekly, final_events):
+def discharge_note(username, case_id, weekly, final_events, discharge_date):
     case = require_case(username, case_id)
+    discharge_date = (discharge_date or "").strip()
+    if not re.fullmatch(r"\d{4}/\d{1,2}/\d{1,2}", discharge_date):
+        raise gr.Error("請輸入實際出院日期，格式 YYYY/MM/DD。")
+    try:
+        datetime.strptime(discharge_date, "%Y/%m/%d")
+    except ValueError:
+        raise gr.Error("出院日期無效，請確認日期。")
     user_input = f"""
+Discharge date (confirmed by user): {discharge_date}
+
 Weekly summaries:
 {weekly}
 
 Final week events and timeline:
 {final_events}
 """
-    result = ask_model(DISCHARGE_PROMPT, user_input)
+    result = ask_model(DISCHARGE_PROMPT, user_input).strip()
+    closing = f"The patient was discharged on {discharge_date}."
+    if result.endswith(closing):
+        result = result[:-len(closing)].rstrip()
+    result = result + "\n\n" + closing
 
     updated = update_case(
         username,
@@ -2287,6 +2420,7 @@ Final week events and timeline:
             {
                 "weekly": weekly,
                 "final_events": final_events,
+                "discharge_date": discharge_date,
                 "output": result,
             }
         ),
@@ -2370,6 +2504,7 @@ def build_login_response(username: str, login_message: str, browser_payload: dic
             "",
             "",
             "",
+            gr.update(active=False), gr.update(visible=False), "",
         )
 
     admin_visible = is_admin_user(username)
@@ -2397,6 +2532,7 @@ def build_login_response(username: str, login_message: str, browser_payload: dic
             admin_account_details_json(username),
             admin_account_details_json(username),
             "已進入 admin 後台。請選擇使用者後載入帳號資訊。",
+            gr.update(active=True), gr.update(visible=True), "登入有效。",
         )
 
     sidebar_dropdown, sidebar_md, selected_case_id = sync_sidebar(username, "Active", "", None)
@@ -2419,6 +2555,7 @@ def build_login_response(username: str, login_message: str, browser_payload: dic
         "",
         "",
         "",
+        gr.update(active=True), gr.update(visible=True), "登入有效。",
     )
 
 def login_user(username: str, password: str, browser_payload: dict | None = None):
@@ -2459,9 +2596,11 @@ def register_user_ui(username: str, password: str, confirm_password: str):
 
 def logout_user(username: str, browser_payload: dict | None = None):
     browser_payload = browser_payload or {}
-    delete_session(username, browser_payload.get("session_token", ""))
-    if username:
-        log_activity(username, "logout", "User logged out")
+    payload_username, token = session_identity(browser_payload)
+    if payload_username and token and (not username or username == payload_username):
+        if validate_session(payload_username, token, touch=False):
+            delete_session(payload_username, token)
+            log_activity(payload_username, "logout", "User logged out")
     return (
         {"username": "", "session_token": ""},
         "",
@@ -2486,23 +2625,28 @@ def logout_user(username: str, browser_payload: dict | None = None):
         "",
         "",
         "",
+        gr.update(active=False), gr.update(visible=False), "",
     )
 
 
 with gr.Blocks(title="Clinical AI Workspace", theme=gr.themes.Soft()) as demo:
-    browser_session = gr.BrowserState({"username": "", "session_token": ""}) if hasattr(gr, "BrowserState") else gr.State({"username": "", "session_token": ""})
+    browser_session = gr.BrowserState({"username": "", "session_token": ""}, storage_key="clinical_workspace_session_v94", secret=browser_state_secret()) if hasattr(gr, "BrowserState") else gr.State({"username": "", "session_token": ""})
     user_state = gr.State("")
     workspace_user_state = gr.State("")
     selected_case_id = gr.State("")
 
     current_user_banner = gr.Markdown("### 尚未登入")
     login_status = gr.Markdown("")
+    session_status = gr.Markdown("")
+    session_timer = gr.Timer(60, active=False)
+    renew_btn = gr.Button("延長登入 / Renew Session", visible=False)
     with gr.Column(visible=False) as admin_panel:
-        gr.Markdown("## Admin 後台 v9.3（帳號管理測試版）")
+        gr.Markdown("## Admin 後台 v9.4（帳號管理測試版）")
         admin_user_search = gr.Textbox(label="搜尋帳號", placeholder="輸入 username")
         admin_user_selector = gr.Dropdown(label="選擇使用者", choices=[], value=None)
         with gr.Row():
             admin_load_btn = gr.Button("載入帳號資訊")
+            admin_logout_btn = gr.Button("Logout")
             admin_reset_btn = gr.Button("Reset Password")
             admin_delete_btn = gr.Button("刪除已註冊帳號", variant="stop")
         admin_user_summary = gr.Markdown("### 帳號資訊 / Session / 活動紀錄\n\n_尚未選擇使用者。_")
@@ -2628,6 +2772,7 @@ with gr.Blocks(title="Clinical AI Workspace", theme=gr.themes.Soft()) as demo:
 
                     with gr.Tab("Weekly Summary"):
                         weekly_week_range = gr.Textbox(label="本週時間範圍 / Week Date Range（建議填寫，例如 2026/04/08-2026/04/14）", lines=2)
+                        weekly_timeline = gr.Textbox(label="Timeline（本週住院事件與日期）", lines=8)
                         weekly_assessment = gr.Textbox(label="Assessment（本週病情評估 / clinical course / treatment response）", lines=8)
                         weekly_lab = gr.Textbox(label="Lab（本週重要 lab / 趨勢）", lines=8)
                         weekly_exam = gr.Textbox(label="檢查結果（影像 / pathology / procedure / consult result）", lines=8)
@@ -2642,6 +2787,7 @@ with gr.Blocks(title="Clinical AI Workspace", theme=gr.themes.Soft()) as demo:
                     with gr.Tab("Discharge Note"):
                         discharge_weekly = gr.Textbox(label="All weekly summaries (optional)", lines=15)
                         discharge_events = gr.Textbox(label="Final week events & timeline", lines=10)
+                        discharge_date_box = gr.Textbox(label="Discharge Date（YYYY/MM/DD）", lines=1)
 
                         with gr.Row():
                             discharge_copy = gr.Button("Copy Weekly Output Here")
@@ -2672,8 +2818,16 @@ with gr.Blocks(title="Clinical AI Workspace", theme=gr.themes.Soft()) as demo:
     login_btn.click(
         login_user,
         inputs=[login_username, login_password, browser_session],
-        outputs=[browser_session, user_state, workspace_user_state, current_user_banner, login_panel, app_panel, case_selector, case_list_preview, selected_case_id, login_status, login_username, login_password, admin_panel, admin_user_selector, admin_user_summary, admin_user_json, admin_cases_json, admin_status],
+        outputs=[browser_session, user_state, workspace_user_state, current_user_banner, login_panel, app_panel, case_selector, case_list_preview, selected_case_id, login_status, login_username, login_password, admin_panel, admin_user_selector, admin_user_summary, admin_user_json, admin_cases_json, admin_status, session_timer, renew_btn, session_status],
     )
+    demo.load(
+        restore_browser_session,
+        inputs=[browser_session],
+        outputs=[browser_session, user_state, workspace_user_state, current_user_banner, login_panel, app_panel, case_selector, case_list_preview, selected_case_id, login_status, login_username, login_password, admin_panel, admin_user_selector, admin_user_summary, admin_user_json, admin_cases_json, admin_status, session_timer, renew_btn, session_status],
+        queue=False,
+    )
+    session_timer.tick(check_session_timer, inputs=[browser_session, user_state, session_status], outputs=[session_status, session_timer], queue=False, show_progress="hidden")
+    renew_btn.click(renew_login, inputs=[browser_session, user_state], outputs=[session_status], queue=False)
     logout_btn.click(
         logout_user,
         inputs=[user_state, browser_session],
@@ -2682,82 +2836,102 @@ with gr.Blocks(title="Clinical AI Workspace", theme=gr.themes.Soft()) as demo:
             selected_case_id, login_status, case_summary,
             chief1, purpose1, history1, outpatient1, emergency1, consult1, labs1, timeline1, output1,
             chief2, purpose2, history2, outpatient2, emergency2, consult2, timeline2, labs2, add_hist, pe2, extra2, admission_date2, diagnosis2, output2,
-            weekly_week_range, weekly_assessment, weekly_lab, weekly_exam, weekly_prev, weekly_out,
-            discharge_weekly, discharge_events, discharge_out,
+            weekly_week_range, weekly_timeline, weekly_assessment, weekly_lab, weekly_exam, weekly_prev, weekly_out,
+            discharge_weekly, discharge_events, discharge_date_box, discharge_out,
             or_history, or_meds, or_surgery, or_extra, or_out,
             handoff_problem, handoff_assessment, handoff_plan, handoff_out,
-            admin_panel, admin_user_selector, admin_user_summary, admin_user_json, admin_cases_json, admin_status,
+            admin_panel, admin_user_selector, admin_user_summary, admin_user_json, admin_cases_json, admin_status, session_timer, renew_btn, session_status,
+        ],
+    )
+    admin_logout_btn.click(
+        logout_user,
+        inputs=[user_state, browser_session],
+        outputs=[
+            browser_session, user_state, workspace_user_state, current_user_banner, login_panel, app_panel, case_selector, case_list_preview,
+            selected_case_id, login_status, case_summary,
+            chief1, purpose1, history1, outpatient1, emergency1, consult1, labs1, timeline1, output1,
+            chief2, purpose2, history2, outpatient2, emergency2, consult2, timeline2, labs2, add_hist, pe2, extra2, admission_date2, diagnosis2, output2,
+            weekly_week_range, weekly_timeline, weekly_assessment, weekly_lab, weekly_exam, weekly_prev, weekly_out,
+            discharge_weekly, discharge_events, discharge_date_box, discharge_out,
+            or_history, or_meds, or_surgery, or_extra, or_out,
+            handoff_problem, handoff_assessment, handoff_plan, handoff_out,
+            admin_panel, admin_user_selector, admin_user_summary, admin_user_json, admin_cases_json, admin_status, session_timer, renew_btn, session_status,
         ],
     )
 
     change_password_btn.click(
-        change_password,
-        inputs=[user_state, old_password_box, new_password_box, confirm_new_password_box],
+        guarded(change_password),
+        inputs=[browser_session, user_state, old_password_box, new_password_box, confirm_new_password_box],
         outputs=[change_password_status, old_password_box, new_password_box, confirm_new_password_box],
     )
 
     admin_load_btn.click(
-        load_admin_user_data,
-        inputs=[user_state, admin_user_selector],
+        guarded(load_admin_user_data),
+        inputs=[browser_session, user_state, admin_user_selector],
         outputs=[workspace_user_state, app_panel, case_selector, case_list_preview, selected_case_id, case_summary, admin_user_summary, admin_user_json, admin_cases_json, admin_status],
     )
     admin_reset_btn.click(
-        admin_reset_password,
-        inputs=[user_state, admin_user_selector],
+        guarded(admin_reset_password),
+        inputs=[browser_session, user_state, admin_user_selector],
         outputs=[admin_user_summary, admin_user_json, admin_cases_json, admin_status],
     )
     admin_delete_btn.click(
-        delete_registered_user,
-        inputs=[user_state, admin_user_selector],
+        guarded(delete_registered_user),
+        inputs=[browser_session, user_state, admin_user_selector],
         outputs=[admin_user_selector, admin_user_summary, admin_user_json, admin_cases_json, admin_status],
     )
 
     # Sidebar refresh / filter
     status_filter.change(
-        refresh_sidebar_ui,
-        inputs=[workspace_user_state, status_filter, case_search, selected_case_id],
+        guarded(refresh_sidebar_ui, workspace=True),
+        inputs=[browser_session, user_state, workspace_user_state, status_filter, case_search, selected_case_id],
         outputs=[case_selector, case_list_preview, selected_case_id],
     )
     case_search.submit(
-        refresh_sidebar_ui,
-        inputs=[workspace_user_state, status_filter, case_search, selected_case_id],
+        guarded(refresh_sidebar_ui, workspace=True),
+        inputs=[browser_session, user_state, workspace_user_state, status_filter, case_search, selected_case_id],
         outputs=[case_selector, case_list_preview, selected_case_id],
     )
     refresh_sidebar_btn.click(
-        refresh_sidebar_ui,
-        inputs=[workspace_user_state, status_filter, case_search, selected_case_id],
+        guarded(refresh_sidebar_ui, workspace=True),
+        inputs=[browser_session, user_state, workspace_user_state, status_filter, case_search, selected_case_id],
         outputs=[case_selector, case_list_preview, selected_case_id],
     )
 
     create_case_btn.click(
-        create_case,
-        inputs=[workspace_user_state, new_mrn, new_name, new_age, new_sex, status_filter, case_search],
+        guarded(create_case, workspace=True),
+        inputs=[browser_session, user_state, workspace_user_state, new_mrn, new_name, new_age, new_sex, status_filter, case_search],
         outputs=[case_selector, case_list_preview, selected_case_id, case_summary, new_mrn, new_name, new_age, new_sex, case_status_message],
     )
 
     load_case_btn.click(
-        load_selected_case,
-        inputs=[workspace_user_state, case_selector],
+        guarded(load_selected_case, workspace=True),
+        inputs=[browser_session, user_state, workspace_user_state, case_selector],
         outputs=[
             selected_case_id, case_summary,
             chief1, purpose1, history1, outpatient1, emergency1, consult1, labs1, timeline1, output1,
             chief2, purpose2, history2, outpatient2, emergency2, consult2, timeline2, labs2, add_hist, pe2, extra2, admission_date2, diagnosis2, output2,
-            weekly_week_range, weekly_assessment, weekly_lab, weekly_exam, weekly_prev, weekly_out,
-            discharge_weekly, discharge_events, discharge_out,
+            weekly_week_range, weekly_timeline, weekly_assessment, weekly_lab, weekly_exam, weekly_prev, weekly_out,
+            discharge_weekly, discharge_events, discharge_date_box, discharge_out,
             or_history, or_meds, or_surgery, or_extra, or_out,
             handoff_problem, handoff_assessment, handoff_plan, handoff_out,
             case_status_message,
         ],
     )
+    def load_case_on_change(payload, current_username, workspace_username, case_id):
+        if not case_id:
+            return (None, patient_summary_md(None), *empty_stage1(), *empty_stage2(), *empty_weekly(), *empty_discharge(), *empty_or(), *empty_handoff(), "")
+        return guarded(load_selected_case, workspace=True)(payload, current_username, workspace_username, case_id)
+
     case_selector.change(
-        load_selected_case,
-        inputs=[workspace_user_state, case_selector],
+        load_case_on_change,
+        inputs=[browser_session, user_state, workspace_user_state, case_selector],
         outputs=[
             selected_case_id, case_summary,
             chief1, purpose1, history1, outpatient1, emergency1, consult1, labs1, timeline1, output1,
             chief2, purpose2, history2, outpatient2, emergency2, consult2, timeline2, labs2, add_hist, pe2, extra2, admission_date2, diagnosis2, output2,
-            weekly_week_range, weekly_assessment, weekly_lab, weekly_exam, weekly_prev, weekly_out,
-            discharge_weekly, discharge_events, discharge_out,
+            weekly_week_range, weekly_timeline, weekly_assessment, weekly_lab, weekly_exam, weekly_prev, weekly_out,
+            discharge_weekly, discharge_events, discharge_date_box, discharge_out,
             or_history, or_meds, or_surgery, or_extra, or_out,
             handoff_problem, handoff_assessment, handoff_plan, handoff_out,
             case_status_message,
@@ -2765,27 +2939,26 @@ with gr.Blocks(title="Clinical AI Workspace", theme=gr.themes.Soft()) as demo:
     )
 
     save_workspace_btn.click(
-        save_workspace,
-        inputs=[
-            workspace_user_state, selected_case_id,
+        guarded(save_workspace, workspace=True),
+        inputs=[browser_session, user_state, workspace_user_state, selected_case_id,
             chief1, purpose1, history1, outpatient1, emergency1, consult1, labs1, timeline1, output1,
             chief2, purpose2, history2, outpatient2, emergency2, consult2, timeline2, labs2, add_hist, pe2, extra2, admission_date2, diagnosis2, output2,
-            weekly_week_range, weekly_assessment, weekly_lab, weekly_exam, weekly_prev, weekly_out,
-            discharge_weekly, discharge_events, discharge_out,
+            weekly_week_range, weekly_timeline, weekly_assessment, weekly_lab, weekly_exam, weekly_prev, weekly_out,
+            discharge_weekly, discharge_events, discharge_date_box, discharge_out,
             or_history, or_meds, or_surgery, or_extra, or_out,
             handoff_problem, handoff_assessment, handoff_plan, handoff_out,
         ],
         outputs=[case_summary, case_status_message],
     )
     reload_workspace_btn.click(
-        load_selected_case,
-        inputs=[workspace_user_state, selected_case_id],
+        guarded(load_selected_case, workspace=True),
+        inputs=[browser_session, user_state, workspace_user_state, selected_case_id],
         outputs=[
             selected_case_id, case_summary,
             chief1, purpose1, history1, outpatient1, emergency1, consult1, labs1, timeline1, output1,
             chief2, purpose2, history2, outpatient2, emergency2, consult2, timeline2, labs2, add_hist, pe2, extra2, admission_date2, diagnosis2, output2,
-            weekly_week_range, weekly_assessment, weekly_lab, weekly_exam, weekly_prev, weekly_out,
-            discharge_weekly, discharge_events, discharge_out,
+            weekly_week_range, weekly_timeline, weekly_assessment, weekly_lab, weekly_exam, weekly_prev, weekly_out,
+            discharge_weekly, discharge_events, discharge_date_box, discharge_out,
             or_history, or_meds, or_surgery, or_extra, or_out,
             handoff_problem, handoff_assessment, handoff_plan, handoff_out,
             case_status_message,
@@ -2793,24 +2966,24 @@ with gr.Blocks(title="Clinical AI Workspace", theme=gr.themes.Soft()) as demo:
     )
 
     discharge_case_btn.click(
-        move_case_to_archive,
-        inputs=[workspace_user_state, selected_case_id, status_filter, case_search],
+        guarded(move_case_to_archive, workspace=True),
+        inputs=[browser_session, user_state, workspace_user_state, selected_case_id, status_filter, case_search],
         outputs=[case_selector, case_list_preview, selected_case_id, case_summary, case_status_message],
     )
     restore_case_btn.click(
-        restore_case,
-        inputs=[workspace_user_state, selected_case_id, status_filter, case_search],
+        guarded(restore_case, workspace=True),
+        inputs=[browser_session, user_state, workspace_user_state, selected_case_id, status_filter, case_search],
         outputs=[case_selector, case_list_preview, selected_case_id, case_summary, case_status_message],
     )
     delete_case_btn.click(
-        delete_case,
-        inputs=[workspace_user_state, selected_case_id, status_filter, case_search],
+        guarded(delete_case, workspace=True),
+        inputs=[browser_session, user_state, workspace_user_state, selected_case_id, status_filter, case_search],
         outputs=[
             case_selector, case_list_preview, selected_case_id, case_summary,
             chief1, purpose1, history1, outpatient1, emergency1, consult1, labs1, timeline1, output1,
             chief2, purpose2, history2, outpatient2, emergency2, consult2, timeline2, labs2, add_hist, pe2, extra2, admission_date2, diagnosis2, output2,
-            weekly_week_range, weekly_assessment, weekly_lab, weekly_exam, weekly_prev, weekly_out,
-            discharge_weekly, discharge_events, discharge_out,
+            weekly_week_range, weekly_timeline, weekly_assessment, weekly_lab, weekly_exam, weekly_prev, weekly_out,
+            discharge_weekly, discharge_events, discharge_date_box, discharge_out,
             or_history, or_meds, or_surgery, or_extra, or_out,
             handoff_problem, handoff_assessment, handoff_plan, handoff_out,
             case_status_message,
@@ -2818,8 +2991,8 @@ with gr.Blocks(title="Clinical AI Workspace", theme=gr.themes.Soft()) as demo:
     )
 
     btn1.click(
-        admission_stage1,
-        inputs=[workspace_user_state, selected_case_id, chief1, purpose1, history1, outpatient1, emergency1, consult1, labs1],
+        guarded(admission_stage1, workspace=True),
+        inputs=[browser_session, user_state, workspace_user_state, selected_case_id, chief1, purpose1, history1, outpatient1, emergency1, consult1, labs1],
         outputs=[timeline1, output1, case_summary],
     )
     btn1_clear.click(lambda: empty_stage1(), outputs=[chief1, purpose1, history1, outpatient1, emergency1, consult1, labs1, timeline1, output1])
@@ -2830,45 +3003,45 @@ with gr.Blocks(title="Clinical AI Workspace", theme=gr.themes.Soft()) as demo:
         outputs=[chief2, purpose2, history2, outpatient2, emergency2, consult2, timeline2, labs2],
     )
     btn2.click(
-        admission_stage2,
-        inputs=[workspace_user_state, selected_case_id, chief2, purpose2, history2, outpatient2, emergency2, consult2, timeline2, labs2, add_hist, pe2, extra2, admission_date2, diagnosis2],
+        guarded(admission_stage2, workspace=True),
+        inputs=[browser_session, user_state, workspace_user_state, selected_case_id, chief2, purpose2, history2, outpatient2, emergency2, consult2, timeline2, labs2, add_hist, pe2, extra2, admission_date2, diagnosis2],
         outputs=[output2, case_summary, or_history],
     )
     btn2_clear.click(lambda: empty_stage2(), outputs=[chief2, purpose2, history2, outpatient2, emergency2, consult2, timeline2, labs2, add_hist, pe2, extra2, admission_date2, diagnosis2, output2])
 
     weekly_btn.click(
-        weekly_summary,
-        inputs=[workspace_user_state, selected_case_id, weekly_week_range, weekly_assessment, weekly_lab, weekly_exam, weekly_prev],
+        guarded(weekly_summary, workspace=True),
+        inputs=[browser_session, user_state, workspace_user_state, selected_case_id, weekly_week_range, weekly_timeline, weekly_assessment, weekly_lab, weekly_exam, weekly_prev],
         outputs=[weekly_out, case_summary, discharge_weekly],
     )
-    weekly_clear.click(lambda: empty_weekly(), outputs=[weekly_week_range, weekly_assessment, weekly_lab, weekly_exam, weekly_prev, weekly_out])
+    weekly_clear.click(lambda: empty_weekly(), outputs=[weekly_week_range, weekly_timeline, weekly_assessment, weekly_lab, weekly_exam, weekly_prev, weekly_out])
 
     discharge_copy.click(copy_weekly_to_discharge, inputs=[weekly_out], outputs=[discharge_weekly])
     discharge_btn.click(
-        discharge_note,
-        inputs=[workspace_user_state, selected_case_id, discharge_weekly, discharge_events],
+        guarded(discharge_note, workspace=True),
+        inputs=[browser_session, user_state, workspace_user_state, selected_case_id, discharge_weekly, discharge_events, discharge_date_box],
         outputs=[discharge_out, case_summary],
     )
-    discharge_clear.click(lambda: empty_discharge(), outputs=[discharge_weekly, discharge_events, discharge_out])
+    discharge_clear.click(lambda: empty_discharge(), outputs=[discharge_weekly, discharge_events, discharge_date_box, discharge_out])
 
     handoff_btn.click(
-        handoff_summary,
-        inputs=[workspace_user_state, selected_case_id, handoff_problem, handoff_assessment, handoff_plan],
+        guarded(handoff_summary, workspace=True),
+        inputs=[browser_session, user_state, workspace_user_state, selected_case_id, handoff_problem, handoff_assessment, handoff_plan],
         outputs=[handoff_out, case_summary],
     )
     handoff_clear.click(lambda: empty_handoff(), outputs=[handoff_problem, handoff_assessment, handoff_plan, handoff_out])
 
     or_copy_history.click(copy_history_to_or, inputs=[history2], outputs=[or_history])
     or_btn.click(
-        or_briefing,
-        inputs=[workspace_user_state, selected_case_id, or_history, or_meds, or_surgery, or_extra],
+        guarded(or_briefing, workspace=True),
+        inputs=[browser_session, user_state, workspace_user_state, selected_case_id, or_history, or_meds, or_surgery, or_extra],
         outputs=[or_out, case_summary],
     )
     or_clear.click(lambda: empty_or(), outputs=[or_history, or_meds, or_surgery, or_extra, or_out])
 
     admin_user_search.submit(
-        refresh_admin_user_search,
-        inputs=[user_state, admin_user_search],
+        guarded(refresh_admin_user_search),
+        inputs=[browser_session, user_state, admin_user_search],
         outputs=[admin_user_selector, admin_user_summary, admin_user_json, admin_cases_json, admin_status],
     )
 
