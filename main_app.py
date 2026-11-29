@@ -8,7 +8,7 @@ import re
 import threading
 from functools import wraps
 from copy import deepcopy
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from openai import OpenAI
@@ -26,6 +26,10 @@ SESSIONS_DB_PATH = APP_DATA_DIR / "sessions.json"
 ACTIVITY_LOG_PATH = APP_DATA_DIR / "activity_log.json"
 USER_DATA_DIR = APP_DATA_DIR / "users"
 SESSION_EXPIRE_HOURS = max(1, int(os.environ.get("SESSION_EXPIRE_HOURS", "1")))  # idle hours; Railway Variables may override
+SESSION_CHECK_SECONDS = max(0, int(os.environ.get("SESSION_CHECK_SECONDS", "60")))
+TAIWAN_TZ = timezone(timedelta(hours=8))
+# Previous Railway versions stored naive server timestamps (normally UTC).
+LEGACY_TIMESTAMP_TZ = timezone(timedelta(hours=int(os.environ.get("LEGACY_TIMESTAMP_TZ_OFFSET_HOURS", "0"))))
 
 APP_DATA_DIR.mkdir(parents=True, exist_ok=True)
 USER_DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -51,8 +55,32 @@ def get_client():
 # =========================================================
 # Helpers
 # =========================================================
+def now_taiwan() -> datetime:
+    return datetime.now(TAIWAN_TZ)
+
+
 def now_iso() -> str:
-    return datetime.now().isoformat(timespec="seconds")
+    return now_taiwan().isoformat(timespec="seconds")
+
+
+def parse_stored_timestamp(value: str) -> datetime:
+    dt = datetime.fromisoformat(value)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=LEGACY_TIMESTAMP_TZ)
+    return dt.astimezone(TAIWAN_TZ)
+
+
+def normalize_metadata_times(db: dict, collection: str) -> dict:
+    # Normalize only system-generated metadata, never clinical notes or dates.
+    for record in db.get(collection, []):
+        for key in ("created_at", "updated_at", "last_login_at", "password_updated_at", "discharged_at", "time"):
+            value = record.get(key)
+            if isinstance(value, str) and value:
+                try:
+                    record[key] = parse_stored_timestamp(value).isoformat(timespec="seconds")
+                except (ValueError, TypeError):
+                    pass
+    return db
 
 
 def parse_timeline_date(date_str: str):
@@ -69,7 +97,7 @@ def parse_timeline_date(date_str: str):
         try:
             parsed = datetime.strptime(normalized, fmt)
             if fmt == "%m/%d":
-                parsed = parsed.replace(year=datetime.now().year)
+                parsed = parsed.replace(year=now_taiwan().year)
             if fmt == "%Y/%m":
                 parsed = parsed.replace(day=1)
             return parsed
@@ -275,7 +303,7 @@ def user_case_db_path(username: str) -> Path:
 
 def load_users_db() -> dict:
     try:
-        return json.loads(USERS_DB_PATH.read_text(encoding="utf-8"))
+        return normalize_metadata_times(json.loads(USERS_DB_PATH.read_text(encoding="utf-8")), "users")
     except Exception:
         return {"users": []}
 
@@ -286,7 +314,7 @@ def save_users_db(db: dict) -> None:
 
 def load_sessions_db() -> dict:
     try:
-        return json.loads(SESSIONS_DB_PATH.read_text(encoding="utf-8"))
+        return normalize_metadata_times(json.loads(SESSIONS_DB_PATH.read_text(encoding="utf-8")), "sessions")
     except Exception:
         return {"sessions": []}
 
@@ -302,7 +330,7 @@ def save_sessions_db(db: dict) -> None:
 
 def load_activity_db() -> dict:
     try:
-        return json.loads(ACTIVITY_LOG_PATH.read_text(encoding="utf-8"))
+        return normalize_metadata_times(json.loads(ACTIVITY_LOG_PATH.read_text(encoding="utf-8")), "activities")
     except Exception:
         return {"activities": []}
 
@@ -341,7 +369,7 @@ def user_activities(username: str = "", limit: int = 50) -> list[dict]:
 
 
 def recent_login_activities(username: str = "", days: int = 7) -> list[dict]:
-    cutoff = datetime.now() - timedelta(days=days)
+    cutoff = now_taiwan() - timedelta(days=days)
     db = load_activity_db()
     results = []
     for act in db.get("activities", []):
@@ -350,7 +378,7 @@ def recent_login_activities(username: str = "", days: int = 7) -> list[dict]:
         if act.get("action") != "login":
             continue
         try:
-            t = datetime.fromisoformat(act.get("time", ""))
+            t = parse_stored_timestamp(act.get("time", ""))
         except Exception:
             continue
         if t >= cutoff:
@@ -400,16 +428,14 @@ def validate_session(username: str, token: str, touch: bool = True) -> bool:
         return False
     db = load_sessions_db()
     changed = False
-    now = datetime.now()
+    now = now_taiwan()
     kept_sessions = []
     for session in db.get("sessions", []):
         updated_at = session.get("updated_at") or session.get("created_at") or ""
-        expired = False
         try:
-            if SESSION_EXPIRE_HOURS > 0 and updated_at:
-                expired = (now - datetime.fromisoformat(updated_at)) > timedelta(hours=SESSION_EXPIRE_HOURS)
-        except Exception:
-            expired = False
+            expired = (now - parse_stored_timestamp(updated_at)) >= timedelta(hours=SESSION_EXPIRE_HOURS)
+        except (ValueError, TypeError):
+            expired = True
         if expired:
             changed = True
             continue
@@ -764,7 +790,7 @@ def delete_registered_user(current_username: str, target_username: str):
 
 def load_db(username: str) -> dict:
     try:
-        return json.loads(user_case_db_path(username).read_text(encoding="utf-8"))
+        return normalize_metadata_times(json.loads(user_case_db_path(username).read_text(encoding="utf-8")), "cases")
     except Exception:
         return {"cases": []}
 
@@ -1274,8 +1300,11 @@ def guarded(fn, workspace=False):
             target = args[0] if args else ""
             if not target or (target != username and not is_admin_user(username)):
                 raise gr.Error("請先登入或選擇要查看的使用者。")
-            return fn(*args)
-        return fn(username, *args)
+            result = fn(*args)
+        else:
+            result = fn(username, *args)
+        values = result if isinstance(result, tuple) else (result,)
+        return (*values, session_notice(payload, current_username))
     return call
 
 
@@ -1284,33 +1313,68 @@ def session_notice(payload, current_username):
     if not username and not current_username:
         return ""
     if not current_username or current_username != username or not validate_session(username, token, touch=False):
-        return "**登入已失效或伺服器已重啟。請先複製尚未儲存的內容，再重新整理頁面或登入。**"
+        return '<strong class="clinical-session-expired">登入已失效或伺服器已重啟。請先複製尚未儲存的內容，再重新整理頁面或登入。</strong>'
     for session in user_sessions(username):
         if secrets.compare_digest(session.get("token", ""), token):
             try:
-                remaining = timedelta(hours=SESSION_EXPIRE_HOURS) - (datetime.now() - datetime.fromisoformat(session["updated_at"]))
-                if remaining.total_seconds() <= 300:
-                    return "**登入即將到期（約 5 分鐘內）。請儲存 Workspace 或按延長登入。**"
-            except (ValueError, KeyError):
-                pass
-            break
-    return f"登入有效；閒置期限 {SESSION_EXPIRE_HOURS} 小時（儲存、生成等操作會重新計時）。"
+                deadline = parse_stored_timestamp(session["updated_at"]) + timedelta(hours=SESSION_EXPIRE_HOURS)
+                deadline_ms = int(deadline.timestamp() * 1000)
+                now_ms = int(now_taiwan().timestamp() * 1000)
+                seconds = max(0, (deadline_ms - now_ms + 999) // 1000)
+                hh, rest = divmod(seconds, 3600)
+                mm, ss = divmod(rest, 60)
+                return (f'<span class="clinical-session-countdown" data-deadline-ms="{deadline_ms}" '
+                        f'data-server-now-ms="{now_ms}">登入有效｜剩餘 {hh:02d}:{mm:02d}:{ss:02d}</span>')
+            except (ValueError, KeyError, TypeError):
+                break
+    return '<strong class="clinical-session-expired">登入已失效。請重新登入。</strong>'
 
 
 def check_session_timer(payload, current_username, previous_notice):
     notice = session_notice(payload, current_username)
-    expired = "登入已失效" in notice or not notice
-    if notice != previous_notice and (expired or "即將到期" in notice) and notice:
-        gr.Warning(notice.replace("**", ""))
-    return notice, gr.update(active=not expired)
+    expired = "clinical-session-expired" in notice or not notice
+    if expired and notice and "clinical-session-expired" not in (previous_notice or ""):
+        gr.Warning("登入已失效。請先複製尚未儲存的內容，再重新登入。")
+    return notice, gr.update(active=not expired and SESSION_CHECK_SECONDS > 0)
 
 
 def renew_login(payload, current_username):
     username, token = session_identity(payload)
     if current_username and current_username == username and validate_session(username, token):
-        return f"已延長登入；閒置期限重新計算 {SESSION_EXPIRE_HOURS} 小時。"
+        return session_notice(payload, current_username)
     return session_notice(payload, current_username)
 
+
+# Pure browser-side rendering: no HTTP requests or AI calls on each second.
+SESSION_COUNTDOWN_JS = r"""() => {
+    if (window.__clinicalSessionCountdown) clearInterval(window.__clinicalSessionCountdown);
+    let lastNode = null, lastSample = null, offset = 0;
+    const render = () => {
+        const selector = '#clinical-session-status .clinical-session-countdown';
+        const root = document.querySelector('gradio-app');
+        const node = document.querySelector(selector) || root?.shadowRoot?.querySelector(selector);
+        if (!node) { lastNode = null; lastSample = null; return; }
+        const deadline = Number(node.dataset.deadlineMs);
+        const serverNow = Number(node.dataset.serverNowMs);
+        if (!Number.isFinite(deadline) || !Number.isFinite(serverNow)) return;
+        const sample = `${deadline}:${serverNow}`;
+        if (lastNode !== node || lastSample !== sample) {
+            offset = serverNow - Date.now();
+            lastNode = node; lastSample = sample;
+        }
+        const seconds = Math.max(0, Math.ceil((deadline - (Date.now() + offset)) / 1000));
+        const hh = String(Math.floor(seconds / 3600)).padStart(2, '0');
+        const mm = String(Math.floor(seconds % 3600 / 60)).padStart(2, '0');
+        const ss = String(seconds % 60).padStart(2, '0');
+        node.textContent = seconds === 0
+            ? '登入已到期｜00:00:00（請先複製未儲存內容，再重新登入）'
+            : `登入有效｜剩餘 ${hh}:${mm}:${ss}${seconds <= 300 ? '（即將到期，請儲存或延長登入）' : ''}`;
+        node.style.color = seconds <= 300 ? '#b45309' : '';
+    };
+    render();
+    window.__clinicalSessionCountdown = setInterval(render, 1000);
+    return [];
+}"""
 
 def require_user(username: str) -> str:
     username = (username or "").strip()
@@ -2532,7 +2596,7 @@ def build_login_response(username: str, login_message: str, browser_payload: dic
             admin_account_details_json(username),
             admin_account_details_json(username),
             "已進入 admin 後台。請選擇使用者後載入帳號資訊。",
-            gr.update(active=True), gr.update(visible=True), "登入有效。",
+            gr.update(active=SESSION_CHECK_SECONDS > 0), gr.update(visible=True), session_notice(browser_payload, username),
         )
 
     sidebar_dropdown, sidebar_md, selected_case_id = sync_sidebar(username, "Active", "", None)
@@ -2555,7 +2619,7 @@ def build_login_response(username: str, login_message: str, browser_payload: dic
         "",
         "",
         "",
-        gr.update(active=True), gr.update(visible=True), "登入有效。",
+        gr.update(active=SESSION_CHECK_SECONDS > 0), gr.update(visible=True), session_notice(browser_payload, username),
     )
 
 def login_user(username: str, password: str, browser_payload: dict | None = None):
@@ -2637,11 +2701,11 @@ with gr.Blocks(title="Clinical AI Workspace", theme=gr.themes.Soft()) as demo:
 
     current_user_banner = gr.Markdown("### 尚未登入")
     login_status = gr.Markdown("")
-    session_status = gr.Markdown("")
-    session_timer = gr.Timer(60, active=False)
+    session_status = gr.HTML("", elem_id="clinical-session-status")
+    session_timer = gr.Timer(max(1, SESSION_CHECK_SECONDS), active=False)
     renew_btn = gr.Button("延長登入 / Renew Session", visible=False)
     with gr.Column(visible=False) as admin_panel:
-        gr.Markdown("## Admin 後台 v9.4（帳號管理測試版）")
+        gr.Markdown("## Admin 後台 v9.5（帳號管理測試版）")
         admin_user_search = gr.Textbox(label="搜尋帳號", placeholder="輸入 username")
         admin_user_selector = gr.Dropdown(label="選擇使用者", choices=[], value=None)
         with gr.Row():
@@ -2826,6 +2890,7 @@ with gr.Blocks(title="Clinical AI Workspace", theme=gr.themes.Soft()) as demo:
         outputs=[browser_session, user_state, workspace_user_state, current_user_banner, login_panel, app_panel, case_selector, case_list_preview, selected_case_id, login_status, login_username, login_password, admin_panel, admin_user_selector, admin_user_summary, admin_user_json, admin_cases_json, admin_status, session_timer, renew_btn, session_status],
         queue=False,
     )
+    demo.load(fn=None, inputs=None, outputs=None, js=SESSION_COUNTDOWN_JS, queue=False)
     session_timer.tick(check_session_timer, inputs=[browser_session, user_state, session_status], outputs=[session_status, session_timer], queue=False, show_progress="hidden")
     renew_btn.click(renew_login, inputs=[browser_session, user_state], outputs=[session_status], queue=False)
     logout_btn.click(
@@ -2862,46 +2927,46 @@ with gr.Blocks(title="Clinical AI Workspace", theme=gr.themes.Soft()) as demo:
     change_password_btn.click(
         guarded(change_password),
         inputs=[browser_session, user_state, old_password_box, new_password_box, confirm_new_password_box],
-        outputs=[change_password_status, old_password_box, new_password_box, confirm_new_password_box],
+        outputs=[change_password_status, old_password_box, new_password_box, confirm_new_password_box, session_status],
     )
 
     admin_load_btn.click(
         guarded(load_admin_user_data),
         inputs=[browser_session, user_state, admin_user_selector],
-        outputs=[workspace_user_state, app_panel, case_selector, case_list_preview, selected_case_id, case_summary, admin_user_summary, admin_user_json, admin_cases_json, admin_status],
+        outputs=[workspace_user_state, app_panel, case_selector, case_list_preview, selected_case_id, case_summary, admin_user_summary, admin_user_json, admin_cases_json, admin_status, session_status],
     )
     admin_reset_btn.click(
         guarded(admin_reset_password),
         inputs=[browser_session, user_state, admin_user_selector],
-        outputs=[admin_user_summary, admin_user_json, admin_cases_json, admin_status],
+        outputs=[admin_user_summary, admin_user_json, admin_cases_json, admin_status, session_status],
     )
     admin_delete_btn.click(
         guarded(delete_registered_user),
         inputs=[browser_session, user_state, admin_user_selector],
-        outputs=[admin_user_selector, admin_user_summary, admin_user_json, admin_cases_json, admin_status],
+        outputs=[admin_user_selector, admin_user_summary, admin_user_json, admin_cases_json, admin_status, session_status],
     )
 
     # Sidebar refresh / filter
     status_filter.change(
         guarded(refresh_sidebar_ui, workspace=True),
         inputs=[browser_session, user_state, workspace_user_state, status_filter, case_search, selected_case_id],
-        outputs=[case_selector, case_list_preview, selected_case_id],
+        outputs=[case_selector, case_list_preview, selected_case_id, session_status],
     )
     case_search.submit(
         guarded(refresh_sidebar_ui, workspace=True),
         inputs=[browser_session, user_state, workspace_user_state, status_filter, case_search, selected_case_id],
-        outputs=[case_selector, case_list_preview, selected_case_id],
+        outputs=[case_selector, case_list_preview, selected_case_id, session_status],
     )
     refresh_sidebar_btn.click(
         guarded(refresh_sidebar_ui, workspace=True),
         inputs=[browser_session, user_state, workspace_user_state, status_filter, case_search, selected_case_id],
-        outputs=[case_selector, case_list_preview, selected_case_id],
+        outputs=[case_selector, case_list_preview, selected_case_id, session_status],
     )
 
     create_case_btn.click(
         guarded(create_case, workspace=True),
         inputs=[browser_session, user_state, workspace_user_state, new_mrn, new_name, new_age, new_sex, status_filter, case_search],
-        outputs=[case_selector, case_list_preview, selected_case_id, case_summary, new_mrn, new_name, new_age, new_sex, case_status_message],
+        outputs=[case_selector, case_list_preview, selected_case_id, case_summary, new_mrn, new_name, new_age, new_sex, case_status_message, session_status],
     )
 
     load_case_btn.click(
@@ -2915,12 +2980,12 @@ with gr.Blocks(title="Clinical AI Workspace", theme=gr.themes.Soft()) as demo:
             discharge_weekly, discharge_events, discharge_date_box, discharge_out,
             or_history, or_meds, or_surgery, or_extra, or_out,
             handoff_problem, handoff_assessment, handoff_plan, handoff_out,
-            case_status_message,
+            case_status_message, session_status,
         ],
     )
     def load_case_on_change(payload, current_username, workspace_username, case_id):
         if not case_id:
-            return (None, patient_summary_md(None), *empty_stage1(), *empty_stage2(), *empty_weekly(), *empty_discharge(), *empty_or(), *empty_handoff(), "")
+            return (None, patient_summary_md(None), *empty_stage1(), *empty_stage2(), *empty_weekly(), *empty_discharge(), *empty_or(), *empty_handoff(), "", session_notice(payload, current_username))
         return guarded(load_selected_case, workspace=True)(payload, current_username, workspace_username, case_id)
 
     case_selector.change(
@@ -2934,7 +2999,7 @@ with gr.Blocks(title="Clinical AI Workspace", theme=gr.themes.Soft()) as demo:
             discharge_weekly, discharge_events, discharge_date_box, discharge_out,
             or_history, or_meds, or_surgery, or_extra, or_out,
             handoff_problem, handoff_assessment, handoff_plan, handoff_out,
-            case_status_message,
+            case_status_message, session_status,
         ],
     )
 
@@ -2948,7 +3013,7 @@ with gr.Blocks(title="Clinical AI Workspace", theme=gr.themes.Soft()) as demo:
             or_history, or_meds, or_surgery, or_extra, or_out,
             handoff_problem, handoff_assessment, handoff_plan, handoff_out,
         ],
-        outputs=[case_summary, case_status_message],
+        outputs=[case_summary, case_status_message, session_status],
     )
     reload_workspace_btn.click(
         guarded(load_selected_case, workspace=True),
@@ -2961,19 +3026,19 @@ with gr.Blocks(title="Clinical AI Workspace", theme=gr.themes.Soft()) as demo:
             discharge_weekly, discharge_events, discharge_date_box, discharge_out,
             or_history, or_meds, or_surgery, or_extra, or_out,
             handoff_problem, handoff_assessment, handoff_plan, handoff_out,
-            case_status_message,
+            case_status_message, session_status,
         ],
     )
 
     discharge_case_btn.click(
         guarded(move_case_to_archive, workspace=True),
         inputs=[browser_session, user_state, workspace_user_state, selected_case_id, status_filter, case_search],
-        outputs=[case_selector, case_list_preview, selected_case_id, case_summary, case_status_message],
+        outputs=[case_selector, case_list_preview, selected_case_id, case_summary, case_status_message, session_status],
     )
     restore_case_btn.click(
         guarded(restore_case, workspace=True),
         inputs=[browser_session, user_state, workspace_user_state, selected_case_id, status_filter, case_search],
-        outputs=[case_selector, case_list_preview, selected_case_id, case_summary, case_status_message],
+        outputs=[case_selector, case_list_preview, selected_case_id, case_summary, case_status_message, session_status],
     )
     delete_case_btn.click(
         guarded(delete_case, workspace=True),
@@ -2986,14 +3051,14 @@ with gr.Blocks(title="Clinical AI Workspace", theme=gr.themes.Soft()) as demo:
             discharge_weekly, discharge_events, discharge_date_box, discharge_out,
             or_history, or_meds, or_surgery, or_extra, or_out,
             handoff_problem, handoff_assessment, handoff_plan, handoff_out,
-            case_status_message,
+            case_status_message, session_status,
         ],
     )
 
     btn1.click(
         guarded(admission_stage1, workspace=True),
         inputs=[browser_session, user_state, workspace_user_state, selected_case_id, chief1, purpose1, history1, outpatient1, emergency1, consult1, labs1],
-        outputs=[timeline1, output1, case_summary],
+        outputs=[timeline1, output1, case_summary, session_status],
     )
     btn1_clear.click(lambda: empty_stage1(), outputs=[chief1, purpose1, history1, outpatient1, emergency1, consult1, labs1, timeline1, output1])
 
@@ -3005,14 +3070,14 @@ with gr.Blocks(title="Clinical AI Workspace", theme=gr.themes.Soft()) as demo:
     btn2.click(
         guarded(admission_stage2, workspace=True),
         inputs=[browser_session, user_state, workspace_user_state, selected_case_id, chief2, purpose2, history2, outpatient2, emergency2, consult2, timeline2, labs2, add_hist, pe2, extra2, admission_date2, diagnosis2],
-        outputs=[output2, case_summary, or_history],
+        outputs=[output2, case_summary, or_history, session_status],
     )
     btn2_clear.click(lambda: empty_stage2(), outputs=[chief2, purpose2, history2, outpatient2, emergency2, consult2, timeline2, labs2, add_hist, pe2, extra2, admission_date2, diagnosis2, output2])
 
     weekly_btn.click(
         guarded(weekly_summary, workspace=True),
         inputs=[browser_session, user_state, workspace_user_state, selected_case_id, weekly_week_range, weekly_timeline, weekly_assessment, weekly_lab, weekly_exam, weekly_prev],
-        outputs=[weekly_out, case_summary, discharge_weekly],
+        outputs=[weekly_out, case_summary, discharge_weekly, session_status],
     )
     weekly_clear.click(lambda: empty_weekly(), outputs=[weekly_week_range, weekly_timeline, weekly_assessment, weekly_lab, weekly_exam, weekly_prev, weekly_out])
 
@@ -3020,14 +3085,14 @@ with gr.Blocks(title="Clinical AI Workspace", theme=gr.themes.Soft()) as demo:
     discharge_btn.click(
         guarded(discharge_note, workspace=True),
         inputs=[browser_session, user_state, workspace_user_state, selected_case_id, discharge_weekly, discharge_events, discharge_date_box],
-        outputs=[discharge_out, case_summary],
+        outputs=[discharge_out, case_summary, session_status],
     )
     discharge_clear.click(lambda: empty_discharge(), outputs=[discharge_weekly, discharge_events, discharge_date_box, discharge_out])
 
     handoff_btn.click(
         guarded(handoff_summary, workspace=True),
         inputs=[browser_session, user_state, workspace_user_state, selected_case_id, handoff_problem, handoff_assessment, handoff_plan],
-        outputs=[handoff_out, case_summary],
+        outputs=[handoff_out, case_summary, session_status],
     )
     handoff_clear.click(lambda: empty_handoff(), outputs=[handoff_problem, handoff_assessment, handoff_plan, handoff_out])
 
@@ -3035,14 +3100,14 @@ with gr.Blocks(title="Clinical AI Workspace", theme=gr.themes.Soft()) as demo:
     or_btn.click(
         guarded(or_briefing, workspace=True),
         inputs=[browser_session, user_state, workspace_user_state, selected_case_id, or_history, or_meds, or_surgery, or_extra],
-        outputs=[or_out, case_summary],
+        outputs=[or_out, case_summary, session_status],
     )
     or_clear.click(lambda: empty_or(), outputs=[or_history, or_meds, or_surgery, or_extra, or_out])
 
     admin_user_search.submit(
         guarded(refresh_admin_user_search),
         inputs=[browser_session, user_state, admin_user_search],
-        outputs=[admin_user_selector, admin_user_summary, admin_user_json, admin_cases_json, admin_status],
+        outputs=[admin_user_selector, admin_user_summary, admin_user_json, admin_cases_json, admin_status, session_status],
     )
 
 
