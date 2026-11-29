@@ -27,6 +27,8 @@ ACTIVITY_LOG_PATH = APP_DATA_DIR / "activity_log.json"
 USER_DATA_DIR = APP_DATA_DIR / "users"
 SESSION_EXPIRE_HOURS = max(1, int(os.environ.get("SESSION_EXPIRE_HOURS", "1")))  # idle hours; Railway Variables may override
 SESSION_CHECK_SECONDS = max(0, int(os.environ.get("SESSION_CHECK_SECONDS", "60")))
+# Enable actual record import only in an institution-approved environment.
+HIS_RECORD_IMPORT_ENABLED = os.environ.get("HIS_RECORD_IMPORT_ENABLED", "0") == "1"
 TAIWAN_TZ = timezone(timedelta(hours=8))
 # Previous Railway versions stored naive server timestamps (normally UTC).
 LEGACY_TIMESTAMP_TZ = timezone(timedelta(hours=int(os.environ.get("LEGACY_TIMESTAMP_TZ_OFFSET_HOURS", "0"))))
@@ -184,7 +186,7 @@ def browser_state_secret():
 
 
 def empty_case_form():
-    return "", "", "", ""
+    return "", "", "", None
 
 
 def empty_stage1():
@@ -1273,6 +1275,7 @@ def patient_summary_md(case: dict | None) -> str:
     return (
         f"### Current Case\n"
         f"- **病歷號 MRN:** {case.get('mrn', '')}\n"
+        f"- **Case ID:** {case.get('id', '')}\n"
         f"- **姓名 Name:** {case.get('name', '')}\n"
         f"- **年齡 Age:** {case.get('age', '')}\n"
         f"- **性別 Sex:** {case.get('sex', '')}\n"
@@ -1534,6 +1537,7 @@ STRICT RULES:
 - DO NOT fabricate physical exam or lab
 - Use formal clinical English
 - Follow EXACT formatting rules
+- Never treat unanswered interview questions, suggested examination items, or unconfirmed checklist prompts as actual symptoms or examination findings. Only explicit clinician answers and confirmed findings are evidence.
 - The patient's age and sex MUST come from "Patient demographics from Create Case"; do NOT infer age from history dates or note dates.
 - Known history usually contains previous admission records or past hospitalization data; treat it as background history, not the current admission, unless explicitly dated and relevant to this admission.
 - Outpatient notes, emergency notes, consultation notes, Stage 1 timeline, and extra recent pre-admission history are supporting materials and should be integrated when relevant
@@ -1576,9 +1580,12 @@ CRITICAL PRESENT ILLNESS WRITING RULES
 - In the FINAL paragraph of Present illness, summarize the current admission reason and the MOST RECENT IMPORTANT objective findings for this admission:
   • important labs
   • important imaging
-  • important abnormal physical examination findings from this admission / on-admission PE, if provided
+  • important abnormal physical examination findings confirmed in the dedicated current admission PE field, if provided; any relevant earlier/other-source PE must retain explicit source/date attribution
 - Only include objective findings that are actually given in the input.
-- Physical examination findings are from THIS admission. When provided, describe them as on-admission/current-admission PE findings rather than remote PE findings.
+- PE SOURCE ATTRIBUTION IS MANDATORY THROUGHOUT THE ENTIRE NOTE (including Present illness, section four, and Objective). Only confirmed findings in the input field "Physical examination findings from this admission / on-admission PE (clinician answers only)" may be presented without a historical source qualifier as the clinician's current admission PE.
+- Any PE finding taken from another input (OPD, ER, consultation, previous admission, timeline, additional or extra history) must have its original clinical source and date/time, if documented, immediately after the finding, e.g. "bilateral basal crackles (ER PE, 2026/11/29)" or "pitting edema (previous admission PE, date not documented)". If original source or date is unavailable, explicitly say source/date not documented; never invent either. A copied timeline does not establish a new examination.
+- Distinguish ED/consult PE even when performed on the same calendar date as admission. Never present an outside-source finding as a personally confirmed current admission finding. Do not imply persistence, resolution, or normal current PE from older findings. If findings conflict, report them separately with their respective source/date; do not merge them.
+- Include clinically relevant historical abnormal PE only when useful; current admission PE takes priority. If there are no confirmed current admission PE findings, explicitly state "Current admission PE findings not documented" (do not infer normality). If current PE is explicitly documented as normal, do not invent abnormal findings.
 - Prioritize the most recent and clinically important findings; do not list every minor value.
 - The final paragraph should therefore explain why this admission is happening now, what the recent key lab/image/PE results show, and then close with the required due-to sentence.
 - The ending sentence of Present illness MUST close with this structure:
@@ -1640,7 +1647,9 @@ diagnosis 2
 → ONLY output:
 
 [Physical Examination Positive Findings]
-- list only abnormal findings from this admission / on-admission PE
+- List confirmed abnormal findings from the dedicated current admission PE field first, followed by relevant abnormal findings from other sources only if clinically useful.
+- Append the original PE source and date/time (if documented) to EVERY finding from outside that dedicated field. Use a separate bullet for each source when findings differ; do not label historical findings as current.
+- If current admission PE is not documented, state this explicitly; historical findings do not substitute for it.
 
 五. 檢驗紀錄(Laboratory Report)
 → DO NOT generate
@@ -1678,7 +1687,7 @@ diagnosis 2
 【Objective】
 
 [Physical examination]
-→ key findings only
+→ Key findings only, prioritizing confirmed current admission PE. For EVERY finding drawn from another input field, append its original clinical source and date/time (or date not documented). Keep prior OPD, ER, consult and prior-admission PE distinct from the clinician's current admission PE. If the latter is missing, state that it is not documented.
 
 [Image]
 → summarize key imaging
@@ -2004,8 +2013,8 @@ def create_case(username, mrn, name, age, sex, status_filter, keyword):
     age = (age or "").strip()
     sex = (sex or "").strip()
 
-    if not mrn or not name or not age or not sex:
-        raise gr.Error("請完整填寫 病歷號、姓名、年齡、性別。")
+    if not mrn or not name or not age or sex not in {"M", "F"}:
+        raise gr.Error("請完整填寫 病歷號、姓名、年齡，並選擇 M 或 F。")
 
     username = require_user(username)
     db = load_db(username)
@@ -2017,14 +2026,14 @@ def create_case(username, mrn, name, age, sex, status_filter, keyword):
     db["cases"].append(case)
     save_db(username, db)
 
-    sidebar_dropdown, sidebar_md, selected_case_id = sync_sidebar(username, status_filter, keyword, case["id"])
+    sidebar_dropdown, sidebar_md, selected_case_id = sync_sidebar(username, "Active", "", case["id"])
+    receipt = json.dumps({"event": "case_created", "case_id": case["id"], "mrn": mrn, "created_at": case["created_at"]}, ensure_ascii=False)
     return (
-        sidebar_dropdown,
-        sidebar_md,
-        selected_case_id,
-        patient_summary_md(case),
-        *empty_case_form(),
-        f"已建立新 case：{mrn} / {name}",
+        sidebar_dropdown, sidebar_md, selected_case_id, patient_summary_md(case),
+        *empty_case_form(), f"已建立新 case：{mrn} / {name}",
+        "Active", "", receipt,
+        *empty_stage1(), *empty_stage2(), *empty_weekly(), *empty_discharge(), *empty_or(), *empty_handoff(),
+        "", "HIS Import Status：等待 Connector。",
     )
 
 
@@ -2194,6 +2203,64 @@ def save_workspace(
 
     return patient_summary_md(updated), f"Workspace saved: {updated['mrn']} / {updated['name']}"
 
+def apply_his_records(username, case_id, raw_payload, *visible_fields):
+    if not HIS_RECORD_IMPORT_ENABLED:
+        raise gr.Error("病歷匯入尚未啟用。須在院方核准的環境設定 HIS_RECORD_IMPORT_ENABLED=1。")
+    case = require_case(username, case_id)
+    if not isinstance(raw_payload, str) or len(raw_payload) > 500_000:
+        raise gr.Error("匯入資料格式或大小不符。")
+    try:
+        payload = json.loads(raw_payload)
+    except (TypeError, ValueError):
+        raise gr.Error("匯入資料不是有效 JSON。")
+    if not isinstance(payload, dict) or set(payload) - {"case_id", "mrn", "records"}:
+        raise gr.Error("匯入資料格式不符。")
+    if payload.get("case_id") != case_id or payload.get("mrn") != case.get("mrn") or case.get("status") != "active":
+        raise gr.Error("Case ID、MRN 或住院狀態不相符，停止匯入。")
+    records = payload.get("records")
+    keys = ("history_text", "outpatient_notes", "emergency_notes", "consult_notes", "labs")
+    allowed = set(keys) | {"admission_date"}
+    if not isinstance(records, dict) or not records or set(records) - allowed or any(not isinstance(v, str) for v in records.values()):
+        raise gr.Error("病歷匯入欄位不符。")
+    if len(visible_fields) != 11:
+        raise gr.Error("表單版本不符。")
+    if not any(v.strip() for v in records.values()):
+        raise gr.Error("沒有可匯入的病歷內容。")
+    merged = list(visible_fields)
+    applied, skipped = [], []
+    def mutate(c):
+        if c.get("mrn") != payload["mrn"] or c.get("status") != "active":
+            raise gr.Error("Case 已變更，停止匯入。")
+        s1, s2 = c["admission"]["stage1"], c["admission"]["stage2"]
+        for k, val in records.items():
+            val = val.strip()
+            if not val:
+                continue
+            if k == "admission_date":
+                try:
+                    datetime.strptime(val, "%Y/%m/%d")
+                except ValueError:
+                    skipped.append(k + " (日期格式不符)")
+                    continue
+                targets = [(s2, 10)]
+            else:
+                i = keys.index(k)
+                targets = [(s1, i), (s2, i+5)]
+            if any(any(str(x or "").strip() not in ("", val) for x in (stage.get(k), merged[i])) for stage, i in targets):
+                skipped.append(k + " (已有內容)")
+                continue
+            for stage, i in targets:
+                stage[k] = val
+                merged[i] = val
+            applied.append(k)
+        if applied:
+            c.setdefault("his_import_log", []).append({"time": now_iso(), "source": "HIS Connector", "fields": applied[:]})
+            c["his_import_log"] = c["his_import_log"][-50:]
+    updated = update_case(username, case_id, mutate)
+    msg = "HIS Import Status｜已匯入：" + (", ".join(applied) or "無") + "｜略過：" + (", ".join(skipped) or "無")
+    return (*merged, patient_summary_md(updated), msg, "")
+
+
 def refresh_sidebar_ui(username, status_filter, keyword, selected_case_id):
     return sync_sidebar(username, status_filter, keyword, selected_case_id)
 
@@ -2201,7 +2268,75 @@ def refresh_sidebar_ui(username, status_filter, keyword, selected_case_id):
 # =========================================================
 # Core workflow functions
 # =========================================================
-def admission_stage1(username, case_id, chief_complaint, admission_purpose, history_text, outpatient_notes, emergency_notes, consult_notes, labs):
+def checklist_section(checklist, title):
+    # Match the named heading, not individual checkbox rows.
+    found = False
+    items = []
+    for line in (checklist or "").splitlines():
+        heading = line.strip().strip("*# ").strip("[]【】 ")
+        if heading.lower().startswith(title.lower()):
+            found = True
+            continue
+        if not found:
+            continue
+        if re.match(r"^\s*(?:\*\*)?[\[【](?!\s*[ xX✓]?\s*\])[^\]】]+[\]】]", line) or re.match(r"^\s*#{1,6}\s", line):
+            break
+        if line.strip():
+            items.append(line.strip())
+    return items
+
+
+def make_pending_checklist(checklist, title):
+    items = checklist_section(checklist, title)
+    return "\n".join(f"{line}  | Answer: " for line in items)
+
+
+def confirmed_checklist_text(text):
+    # Copied prompts are not observations. Send only explicit answers; free text
+    # entered independently is retained. A blank answer never becomes a finding.
+    result = []
+    for line in (text or "").splitlines():
+        if "| Answer:" in line:
+            question, answer = line.split("| Answer:", 1)
+            if answer.strip():
+                result.append(f"Question/exam item: {question.strip()} | Clinician answer: {answer.strip()}")
+        elif re.match(r"^\s*(?:[-*]\s*)?\[\s*\]\s*", line):
+            continue
+        else:
+            result.append(line)
+    return "\n".join(result).strip()
+
+
+_DX_HEADING = re.compile(r"^\s*(?:#{1,6}\s*|\*\*\s*)?(?:(?:[一二三四五六七八九十]+[、.．]|\d+[.、．)])\s*)?[【\[]?\s*(?:出院診斷\s*(?:[（(]\s*Discharge\s+Diagnos(?:is|es)\s*[）)])?|Discharge\s+Diagnos(?:is|es)\s*(?:[（(]\s*出院診斷\s*[）)])?)\s*[】\]]?\s*\*{0,2}\s*[:：]?\s*(.*)$", re.I)
+_NEXT_DX_SECTION = re.compile(r"^\s*(?:#{1,6}\s*|\*\*\s*)?(?:(?:[一二三四五六七八九十]+[、.．]|\d+[.、．)])\s*)?[【\[]?\s*(?:入院診斷|主訴|病史|現病史|過去病史|住院經過|住院治療經過|治療經過|住院病程|病程|出院狀況|出院情況|出院醫囑|出院用藥|出院計畫|出院指示|出院後追蹤|手術|檢查|檢驗|身體診察|併發症|Admission Diagnosis|Chief Complaint|Present Illness|Brief History|Past History|Hospital Course|Course and Treatment|Discharge Condition|Discharge Status|Discharge Medications?|Discharge Instructions?|Discharge Plan|Follow.up|Procedures?|Operations?|Physical Examination|Laboratory|Imaging|Complications?)\s*(?:[:：\[【（(]|$)", re.I)
+
+
+def extract_prior_discharge_diagnosis(history):
+    lines = (history or "").splitlines()
+    matches = [(i, _DX_HEADING.match(line)) for i, line in enumerate(lines) if _DX_HEADING.match(line)]
+    # Multiple discharge summaries without an unambiguous selection: leave blank.
+    if len(matches) != 1:
+        return ""
+    index, match = matches[0]
+    block = [match.group(1).strip()] if match.group(1).strip() else []
+    for line in lines[index+1:]:
+        if _NEXT_DX_SECTION.match(line) or re.match(r"^\s*[一二三四五六七八九十]+[、．.]\s*", line):
+            break
+        if re.match(r"^\s*(?:#{1,6}\s+|【|\[)", line) and not re.match(r"^\s*[【\[]\s*(?:Actives?|Underlyings?|Past|Active problems)\s*[】\]]", line, re.I):
+            break
+        block.append(line)
+    return "\n".join(block).strip()
+
+
+def stage2_suggestions(history, checklist, current_history="", current_pe="", current_dx=""):
+    return (
+        current_history if (current_history or "").strip() else make_pending_checklist(checklist, "Case-specific Questions"),
+        current_pe if (current_pe or "").strip() else make_pending_checklist(checklist, "Focused PE Checklist"),
+        current_dx if (current_dx or "").strip() else extract_prior_discharge_diagnosis(history),
+    )
+
+
+def admission_stage1(username, case_id, chief_complaint, admission_purpose, history_text, outpatient_notes, emergency_notes, consult_notes, labs, current_history, current_pe, current_dx):
     case = require_case(username, case_id)
     timeline_source = build_timeline_source_text(history_text, outpatient_notes, emergency_notes, consult_notes)
     user_input = f"""
@@ -2235,10 +2370,10 @@ Labs / imaging:
         "[Admission Checklist 入院前檢查清單]\n" + (checklist_output or "")
     ).strip()
 
-    updated = update_case(
-        username,
-        case_id,
-        lambda c: c["admission"]["stage1"].update(
+    suggestions = stage2_suggestions(history_text, checklist_output, current_history, current_pe, current_dx)
+    def save_stage1(c):
+        c["admission"]["stage2"].update(dict(zip(("additional_history", "pe_findings", "diagnosis"), suggestions)))
+        c["admission"]["stage1"].update(
             {
                 "chief_complaint": chief_complaint,
                 "admission_purpose": admission_purpose,
@@ -2251,9 +2386,9 @@ Labs / imaging:
                 "checklist_output": checklist_output,
                 "output": combined_output,
             }
-        ),
-    )
-    return timeline_output, checklist_output, patient_summary_md(updated)
+        )
+    updated = update_case(username, case_id, save_stage1)
+    return timeline_output, checklist_output, patient_summary_md(updated), *suggestions
 
 
 def repeat_tentative_diagnosis(result, active, underlying):
@@ -2275,8 +2410,10 @@ def repeat_tentative_diagnosis(result, active, underlying):
 def admission_stage2(username, case_id, chief_complaint, admission_purpose, history_text, outpatient_notes, emergency_notes, consult_notes, timeline_text, labs, additional_history, pe_findings, extra_data, admission_date, diagnosis_text):
     case = require_case(username, case_id)
 
+    confirmed_history = confirmed_checklist_text(additional_history)
+    confirmed_pe = confirmed_checklist_text(pe_findings)
     timeline_source = build_timeline_source_text(
-        history_text, outpatient_notes, emergency_notes, consult_notes, additional_history, extra_data
+        history_text, outpatient_notes, emergency_notes, consult_notes, confirmed_history, extra_data
     )
     timeline_text = sort_timeline_text(timeline_text)
 
@@ -2288,7 +2425,7 @@ def admission_stage2(username, case_id, chief_complaint, admission_purpose, hist
         emergency_notes,
         consult_notes,
         timeline_text,
-        additional_history,
+        confirmed_history,
         extra_data,
         diagnosis_text,
         admission_date,
@@ -2330,11 +2467,11 @@ All source material for chronological integration:
 Labs / imaging:
 {labs}
 
-Additional history obtained:
-{additional_history}
+Additional history obtained (clinician answers only):
+{confirmed_history}
 
-Physical examination findings from this admission / on-admission PE:
-{pe_findings}
+Physical examination findings from this admission / on-admission PE (clinician answers only):
+{confirmed_pe or "NOT DOCUMENTED — do not substitute findings from other input fields."}
 
 Extra recent pre-admission history (preserve date/time and integrate chronologically):
 {extra_data}
@@ -2528,8 +2665,8 @@ Additional info:
 # =========================================================
 # Cross-fill helpers
 # =========================================================
-def copy_stage1_to_stage2(chief, purpose, history, outpatient_notes, emergency_notes, consult_notes, timeline_text, labs):
-    return chief, purpose, history, outpatient_notes, emergency_notes, consult_notes, timeline_text, labs
+def copy_stage1_to_stage2(chief, purpose, history, outpatient_notes, emergency_notes, consult_notes, timeline_text, labs, checklist, current_history, current_pe, current_dx):
+    return chief, purpose, history, outpatient_notes, emergency_notes, consult_notes, timeline_text, labs, *stage2_suggestions(history, checklist, current_history, current_pe, current_dx)
 
 
 def copy_weekly_to_discharge(weekly_output):
@@ -2689,7 +2826,7 @@ def logout_user(username: str, browser_payload: dict | None = None):
         "",
         "",
         "",
-        gr.update(active=False), gr.update(visible=False), "",
+        gr.update(active=False), gr.update(visible=False), "", "", "", "HIS Import Status：等待 Connector。",
     )
 
 
@@ -2705,7 +2842,7 @@ with gr.Blocks(title="Clinical AI Workspace", theme=gr.themes.Soft()) as demo:
     session_timer = gr.Timer(max(1, SESSION_CHECK_SECONDS), active=False)
     renew_btn = gr.Button("延長登入 / Renew Session", visible=False)
     with gr.Column(visible=False) as admin_panel:
-        gr.Markdown("## Admin 後台 v9.5（帳號管理測試版）")
+        gr.Markdown("## Admin 後台 v9.6.1（帳號管理測試版）")
         admin_user_search = gr.Textbox(label="搜尋帳號", placeholder="輸入 username")
         admin_user_selector = gr.Dropdown(label="選擇使用者", choices=[], value=None)
         with gr.Row():
@@ -2762,15 +2899,17 @@ with gr.Blocks(title="Clinical AI Workspace", theme=gr.themes.Soft()) as demo:
                     change_password_status = gr.Markdown("")
                 case_list_preview = gr.Markdown("### Cases\n\n_請先登入._")
 
-                with gr.Accordion("新增病人 / Create Case", open=False):
-                    new_mrn = gr.Textbox(label="病歷號 MRN")
-                    new_name = gr.Textbox(label="姓名 Name")
-                    new_age = gr.Textbox(label="年齡 Age")
-                    new_sex = gr.Dropdown(choices=["M", "F", "Other"], label="性別 Sex")
-                    create_case_btn = gr.Button("Create Case")
+                gr.Markdown("### 新增病人 / Create Case")
+                new_mrn = gr.Textbox(label="病歷號 MRN", elem_id="his-create-mrn")
+                import_his_btn = gr.Button("Import from HIS", elem_id="his-import-patient")
+                new_name = gr.Textbox(label="姓名 Name", elem_id="his-create-name")
+                new_age = gr.Textbox(label="年齡 Age", elem_id="his-create-age")
+                new_sex = gr.Radio(choices=["M", "F"], value=None, label="性別 Sex", elem_id="his-create-sex")
+                create_case_btn = gr.Button("Create Case", elem_id="his-create-case", variant="primary")
+                gr.HTML("<div id='his-connector-client-status' role='status'>HIS Connector：等待操作</div>")
 
             with gr.Column(scale=3, min_width=900):
-                case_summary = gr.Markdown("### No case selected\n請先從左側病人列表選擇一個 case。")
+                case_summary = gr.Markdown("### No case selected\n請先從左側病人列表選擇一個 case。", elem_id="his-current-case")
                 with gr.Row():
                     discharge_case_btn = gr.Button("Move to Discharged Archive")
                     restore_case_btn = gr.Button("Restore to Active")
@@ -2778,43 +2917,51 @@ with gr.Blocks(title="Clinical AI Workspace", theme=gr.themes.Soft()) as demo:
                 with gr.Row():
                     save_workspace_btn = gr.Button("💾 Save Workspace")
                     reload_workspace_btn = gr.Button("🔄 Reload Workspace")
-                case_status_message = gr.Markdown("")
+                case_status_message = gr.Markdown("", elem_id="his-case-status")
+                import_records_btn = gr.Button("Import Medical Records", elem_id="his-import-records")
+                his_import_status = gr.Markdown("HIS Import Status：等待 Connector；病歷擷取模組尚未完成。", elem_id="his-record-status")
+                with gr.Accordion("HIS Connector bridge（開發測試用）", open=False):
+                    his_receipt = gr.Textbox(label="Last created case receipt", interactive=False, elem_id="his-created-receipt")
+                    his_payload = gr.Textbox(label="Import payload (JSON)", lines=3, elem_id="his-import-payload")
+                    his_apply_btn = gr.Button("Apply imported records", elem_id="his-apply-records")
 
                 with gr.Tabs():
                     with gr.Tab("Admission Copilot"):
                         gr.Markdown("## Stage 1: Interview Guide")
                         with gr.Row():
-                            chief1 = gr.Textbox(label="Chief Complaint")
-                            purpose1 = gr.Textbox(label="Admission Purpose")
-                        history1 = gr.Textbox(label="Known History / Previous Admission Records（上次住院/過去資料，中英皆可）", lines=10)
-                        outpatient1 = gr.Textbox(label="Outpatient Notes / OPD Record（門診紀錄：請含日期與門診醫師）", lines=6)
-                        emergency1 = gr.Textbox(label="Emergency Notes / ER Record（急診紀錄）", lines=6)
-                        consult1 = gr.Textbox(label="Consultation Notes / Consult Record（照會紀錄：請含時間與科別）", lines=6)
-                        labs1 = gr.Textbox(label="Labs / Imaging (brief)", lines=5)
+                            chief1 = gr.Textbox(label="Chief Complaint", elem_id="his-stage1-chief")
+                            purpose1 = gr.Textbox(label="Admission Purpose", elem_id="his-stage1-purpose")
+                        history1 = gr.Textbox(label="Known History / Previous Admission Records（上次住院/過去資料，中英皆可）", lines=10, elem_id="his-stage1-history")
+                        outpatient1 = gr.Textbox(label="Outpatient Notes / OPD Record（門診紀錄：請含日期與門診醫師）", lines=6, elem_id="his-stage1-opd")
+                        emergency1 = gr.Textbox(label="Emergency Notes / ER Record（急診紀錄）", lines=6, elem_id="his-stage1-er")
+                        consult1 = gr.Textbox(label="Consultation Notes / Consult Record（照會紀錄：請含時間與科別）", lines=6, elem_id="his-stage1-consult")
+                        labs1 = gr.Textbox(label="Labs / Imaging (brief)", lines=5, elem_id="his-stage1-labs")
 
                         with gr.Row():
                             btn1 = gr.Button("Generate Interview Guide")
                             btn1_clear = gr.Button("Clear")
 
                         with gr.Row():
-                            timeline1 = gr.Textbox(label="Current History Timeline", lines=18)
+                            timeline1 = gr.Textbox(label="Current History Timeline", lines=18, elem_id="his-stage1-timeline")
                             output1 = gr.Textbox(label="Admission Checklist", lines=18)
 
                         gr.Markdown("## Stage 2: Final Admission Note")
                         with gr.Row():
-                            chief2 = gr.Textbox(label="Chief Complaint")
-                            purpose2 = gr.Textbox(label="Admission Purpose")
-                        history2 = gr.Textbox(label="Known History / Previous Admission Records（上次住院/過去資料）", lines=10)
-                        outpatient2 = gr.Textbox(label="Outpatient Notes / OPD Record（門診紀錄：請含日期與門診醫師）", lines=6)
-                        emergency2 = gr.Textbox(label="Emergency Notes / ER Record（急診紀錄）", lines=6)
-                        consult2 = gr.Textbox(label="Consultation Notes / Consult Record（照會紀錄：請含時間與科別）", lines=6)
-                        timeline2 = gr.Textbox(label="Current History Timeline", lines=6)
-                        labs2 = gr.Textbox(label="Labs / Imaging", lines=5)
-                        add_hist = gr.Textbox(label="Additional History Obtained", lines=5)
-                        pe2 = gr.Textbox(label="Physical Examination Findings（本次入院 PE）", lines=5)
-                        extra2 = gr.Textbox(label="額外病史", lines=5)
-                        admission_date2 = gr.Textbox(label="Admission Date（入院日期，建議 YYYY/MM/DD）", lines=2)
-                        diagnosis2 = gr.Textbox(label="Diagnosis [Active][Underlying]", lines=5)
+                            chief2 = gr.Textbox(label="Chief Complaint", elem_id="his-stage2-chief")
+                            purpose2 = gr.Textbox(label="Admission Purpose", elem_id="his-stage2-purpose")
+                        history2 = gr.Textbox(label="Known History / Previous Admission Records（上次住院/過去資料）", lines=10, elem_id="his-stage2-history")
+                        outpatient2 = gr.Textbox(label="Outpatient Notes / OPD Record（門診紀錄：請含日期與門診醫師）", lines=6, elem_id="his-stage2-opd")
+                        emergency2 = gr.Textbox(label="Emergency Notes / ER Record（急診紀錄）", lines=6, elem_id="his-stage2-er")
+                        consult2 = gr.Textbox(label="Consultation Notes / Consult Record（照會紀錄：請含時間與科別）", lines=6, elem_id="his-stage2-consult")
+                        timeline2 = gr.Textbox(label="Current History Timeline", lines=6, elem_id="his-stage2-timeline")
+                        labs2 = gr.Textbox(label="Labs / Imaging", lines=5, elem_id="his-stage2-labs")
+                        gr.Markdown("Stage 1 帶入的追問及 PE 項目：請於每行 Answer: 後補上已確認的結果，或直接改寫成確認後的病史／PE。空白 Answer 不會作為病歷事實。")
+                        add_hist = gr.Textbox(label="Additional History Obtained", lines=5, elem_id="his-stage2-additional")
+                        pe2 = gr.Textbox(label="Physical Examination Findings（本次入院 PE）", lines=5, elem_id="his-stage2-pe")
+                        extra2 = gr.Textbox(label="額外病史", lines=5, elem_id="his-stage2-extra")
+                        admission_date2 = gr.Textbox(label="Admission Date（入院日期，建議 YYYY/MM/DD）", lines=2, elem_id="his-stage2-admission-date")
+                        diagnosis2 = gr.Textbox(label="Diagnosis [Active][Underlying]", lines=5, elem_id="his-stage2-diagnosis")
+                        gr.Markdown("自動帶入的上次出院診斷僅供編修；請確認本次 Active／Underlying 分組。")
 
                         with gr.Row():
                             btn_copy_to_stage2 = gr.Button("Copy Stage 1 Inputs to Stage 2")
@@ -2905,7 +3052,7 @@ with gr.Blocks(title="Clinical AI Workspace", theme=gr.themes.Soft()) as demo:
             discharge_weekly, discharge_events, discharge_date_box, discharge_out,
             or_history, or_meds, or_surgery, or_extra, or_out,
             handoff_problem, handoff_assessment, handoff_plan, handoff_out,
-            admin_panel, admin_user_selector, admin_user_summary, admin_user_json, admin_cases_json, admin_status, session_timer, renew_btn, session_status,
+            admin_panel, admin_user_selector, admin_user_summary, admin_user_json, admin_cases_json, admin_status, session_timer, renew_btn, session_status, his_receipt, his_payload, his_import_status,
         ],
     )
     admin_logout_btn.click(
@@ -2920,7 +3067,7 @@ with gr.Blocks(title="Clinical AI Workspace", theme=gr.themes.Soft()) as demo:
             discharge_weekly, discharge_events, discharge_date_box, discharge_out,
             or_history, or_meds, or_surgery, or_extra, or_out,
             handoff_problem, handoff_assessment, handoff_plan, handoff_out,
-            admin_panel, admin_user_selector, admin_user_summary, admin_user_json, admin_cases_json, admin_status, session_timer, renew_btn, session_status,
+            admin_panel, admin_user_selector, admin_user_summary, admin_user_json, admin_cases_json, admin_status, session_timer, renew_btn, session_status, his_receipt, his_payload, his_import_status,
         ],
     )
 
@@ -2963,12 +3110,31 @@ with gr.Blocks(title="Clinical AI Workspace", theme=gr.themes.Soft()) as demo:
         outputs=[case_selector, case_list_preview, selected_case_id, session_status],
     )
 
-    create_case_btn.click(
+    create_event = create_case_btn.click(
         guarded(create_case, workspace=True),
         inputs=[browser_session, user_state, workspace_user_state, new_mrn, new_name, new_age, new_sex, status_filter, case_search],
-        outputs=[case_selector, case_list_preview, selected_case_id, case_summary, new_mrn, new_name, new_age, new_sex, case_status_message, session_status],
+        outputs=[case_selector, case_list_preview, selected_case_id, case_summary, new_mrn, new_name, new_age, new_sex, case_status_message,
+            status_filter, case_search, his_receipt,
+            chief1, purpose1, history1, outpatient1, emergency1, consult1, labs1, timeline1, output1,
+            chief2, purpose2, history2, outpatient2, emergency2, consult2, timeline2, labs2, add_hist, pe2, extra2, admission_date2, diagnosis2, output2,
+            weekly_week_range, weekly_timeline, weekly_assessment, weekly_lab, weekly_exam, weekly_prev, weekly_out,
+            discharge_weekly, discharge_events, discharge_date_box, discharge_out,
+            or_history, or_meds, or_surgery, or_extra, or_out,
+            handoff_problem, handoff_assessment, handoff_plan, handoff_out, his_payload, his_import_status, session_status],
     )
+    create_event.success(fn=None, inputs=None, outputs=None, js="""() => { window.dispatchEvent(new CustomEvent('clinical-his-case-created')); }""", queue=False)
+    import_his_btn.click(fn=None, inputs=None, outputs=None, js="""() => { const el = document.getElementById('his-connector-client-status'); if(el) el.textContent = '已發出查詢要求，需安裝相容 Connector。'; window.dispatchEvent(new CustomEvent('clinical-his-import-patient')); }""", queue=False)
+    import_records_btn.click(fn=None, inputs=None, outputs=None, js="""() => { window.dispatchEvent(new CustomEvent('clinical-his-import-records')); }""", queue=False)
 
+    his_apply_btn.click(
+        guarded(apply_his_records, workspace=True),
+        inputs=[browser_session, user_state, workspace_user_state, selected_case_id, his_payload,
+            history1, outpatient1, emergency1, consult1, labs1,
+            history2, outpatient2, emergency2, consult2, labs2, admission_date2],
+        outputs=[history1, outpatient1, emergency1, consult1, labs1,
+            history2, outpatient2, emergency2, consult2, labs2, admission_date2,
+            case_summary, his_import_status, his_payload, session_status],
+    )
     load_case_btn.click(
         guarded(load_selected_case, workspace=True),
         inputs=[browser_session, user_state, workspace_user_state, case_selector],
@@ -3057,15 +3223,15 @@ with gr.Blocks(title="Clinical AI Workspace", theme=gr.themes.Soft()) as demo:
 
     btn1.click(
         guarded(admission_stage1, workspace=True),
-        inputs=[browser_session, user_state, workspace_user_state, selected_case_id, chief1, purpose1, history1, outpatient1, emergency1, consult1, labs1],
-        outputs=[timeline1, output1, case_summary, session_status],
+        inputs=[browser_session, user_state, workspace_user_state, selected_case_id, chief1, purpose1, history1, outpatient1, emergency1, consult1, labs1, add_hist, pe2, diagnosis2],
+        outputs=[timeline1, output1, case_summary, add_hist, pe2, diagnosis2, session_status],
     )
     btn1_clear.click(lambda: empty_stage1(), outputs=[chief1, purpose1, history1, outpatient1, emergency1, consult1, labs1, timeline1, output1])
 
     btn_copy_to_stage2.click(
         copy_stage1_to_stage2,
-        inputs=[chief1, purpose1, history1, outpatient1, emergency1, consult1, timeline1, labs1],
-        outputs=[chief2, purpose2, history2, outpatient2, emergency2, consult2, timeline2, labs2],
+        inputs=[chief1, purpose1, history1, outpatient1, emergency1, consult1, timeline1, labs1, output1, add_hist, pe2, diagnosis2],
+        outputs=[chief2, purpose2, history2, outpatient2, emergency2, consult2, timeline2, labs2, add_hist, pe2, diagnosis2],
     )
     btn2.click(
         guarded(admission_stage2, workspace=True),
