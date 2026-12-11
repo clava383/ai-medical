@@ -2036,7 +2036,7 @@ def create_case(username, mrn, name, age, sex, status_filter, keyword):
         *empty_case_form(), f"已建立新 case：{mrn} / {name}",
         "Active", "", receipt,
         *empty_stage1(), *empty_stage2(), *empty_weekly(), *empty_discharge(), *empty_or(), *empty_handoff(),
-        "", "HIS Import Status：等待 Connector。",
+        "", "Portal Import Status：等待 Connector。",
     )
 
 
@@ -2215,7 +2215,7 @@ def apply_his_records(username, case_id, raw_payload, *visible_fields):
         payload = json.loads(raw_payload)
     except (TypeError, ValueError):
         raise gr.Error("匯入資料不是有效 JSON。")
-    if not isinstance(payload, dict) or set(payload) - {"case_id", "mrn", "records"}:
+    if not isinstance(payload, dict) or set(payload) - {"case_id", "mrn", "records", "latest_admission_length"}:
         raise gr.Error("匯入資料格式不符。")
     if payload.get("case_id") != case_id or payload.get("mrn") != case.get("mrn") or case.get("status") != "active":
         raise gr.Error("Case ID、MRN 或住院狀態不相符，停止匯入。")
@@ -2224,7 +2224,16 @@ def apply_his_records(username, case_id, raw_payload, *visible_fields):
     allowed = set(keys) | {"admission_date"}
     if not isinstance(records, dict) or not records or set(records) - allowed or any(not isinstance(v, str) for v in records.values()):
         raise gr.Error("病歷匯入欄位不符。")
-    if len(visible_fields) != 11:
+    # The prefix length avoids duplicating a large prior admission in the payload.
+    history = records.get("history_text", "")
+    n = payload.get("latest_admission_length", 0)
+    if type(n) is not int or n < 0 or n > len(history):
+        raise gr.Error("最新住院病摘格式不符。")
+    latest = history[:n]
+    if latest and (not re.match(r"^=== Admission \d{4}-\d{2}-\d{2} → \d{4}-\d{2}-\d{2} ===\n", latest) or
+                   "\n\n=== Admission " in latest or (n < len(history) and not history[n:].startswith("\n\n=== Admission "))):
+        raise gr.Error("最新住院病摘與 Known History 不符。")
+    if len(visible_fields) != 12:
         raise gr.Error("表單版本不符。")
     if not any(v.strip() for v in records.values()):
         raise gr.Error("沒有可匯入的病歷內容。")
@@ -2255,11 +2264,21 @@ def apply_his_records(username, case_id, raw_payload, *visible_fields):
                 stage[k] = val
                 merged[i] = val
             applied.append(k)
+        if "history_text" in applied and "latest_admission_length" in payload:
+            dx = extract_prior_discharge_diagnosis(latest) if latest else ""
+            if dx:
+                if any(str(x or "").strip() not in ("", dx) for x in (s2.get("diagnosis"), merged[11])):
+                    skipped.append("diagnosis (已有內容)")
+                else:
+                    s2["diagnosis"] = merged[11] = dx
+                    applied.append("diagnosis (上次出院診斷，需人工核對)")
+            else:
+                skipped.append("diagnosis (多份病摘或無明確出院診斷，請人工核對)")
         if applied:
             c.setdefault("his_import_log", []).append({"time": now_iso(), "source": "HIS Connector", "fields": applied[:]})
             c["his_import_log"] = c["his_import_log"][-50:]
     updated = update_case(username, case_id, mutate)
-    msg = "HIS Import Status｜已匯入：" + (", ".join(applied) or "無") + "｜略過：" + (", ".join(skipped) or "無")
+    msg = "Portal Import Status｜已匯入：" + (", ".join(applied) or "無") + "｜略過：" + (", ".join(skipped) or "無")
     return (*merged, patient_summary_md(updated), msg, "")
 
 
@@ -2825,7 +2844,7 @@ def logout_user(username: str, browser_payload: dict | None = None):
         "",
         "",
         "",
-        gr.update(active=False), gr.update(visible=False), "", "", "", "HIS Import Status：等待 Connector。",
+        gr.update(active=False), gr.update(visible=False), "", "", "", "Portal Import Status：等待 Connector。",
     )
 
 
@@ -2903,12 +2922,12 @@ with gr.Blocks(title="Clinical AI Workspace", theme=gr.themes.Soft()) as demo:
 
                 gr.Markdown("### 新增病人 / Create Case")
                 new_mrn = gr.Textbox(label="病歷號 MRN", elem_id="his-create-mrn")
-                import_his_btn = gr.Button("Import from HIS", elem_id="his-import-patient")
+                import_his_btn = gr.Button("Import from Portal", elem_id="his-import-patient")
                 new_name = gr.Textbox(label="姓名 Name", elem_id="his-create-name")
                 new_age = gr.Textbox(label="年齡 Age", elem_id="his-create-age")
                 new_sex = gr.Radio(choices=["M", "F"], value=None, label="性別 Sex", elem_id="his-create-sex")
                 create_case_btn = gr.Button("Create Case", elem_id="his-create-case", variant="primary")
-                gr.HTML("<div id='his-connector-client-status' role='status'>HIS Connector：等待操作</div>")
+                gr.HTML("<div id='his-connector-client-status' role='status'>Portal Connector：等待操作</div>")
 
             with gr.Column(scale=3, min_width=900):
                 case_summary = gr.Markdown("### No case selected\n請先從左側病人列表選擇一個 case。", elem_id="his-current-case")
@@ -2921,8 +2940,9 @@ with gr.Blocks(title="Clinical AI Workspace", theme=gr.themes.Soft()) as demo:
                     reload_workspace_btn = gr.Button("🔄 Reload Workspace")
                 case_status_message = gr.Markdown("", elem_id="his-case-status")
                 import_records_btn = gr.Button("Import Medical Records", elem_id="his-import-records")
-                his_import_status = gr.Markdown("HIS Import Status：等待 Connector；病歷擷取模組尚未完成。", elem_id="his-record-status")
-                with gr.Accordion("HIS Connector bridge（開發測試用）", open=False):
+                his_import_status = gr.Markdown("Portal Import Status：等待 Portal Connector。" if HIS_RECORD_IMPORT_ENABLED else "Portal Import Status：病歷匯入未啟用（須院方核准）。", elem_id="his-record-status")
+                gr.HTML('<span id="his-v05-approval" data-enabled="' + ("1" if HIS_RECORD_IMPORT_ENABLED else "0") + '"></span>')
+                with gr.Accordion("Portal Connector bridge（核對 JSON 後手動匯入）", open=HIS_RECORD_IMPORT_ENABLED):
                     his_receipt = gr.Textbox(label="Last created case receipt", interactive=False, elem_id="his-created-receipt")
                     his_payload = gr.Textbox(label="Import payload (JSON)", lines=3, elem_id="his-import-payload")
                     his_apply_btn = gr.Button("Apply imported records", elem_id="his-apply-records")
@@ -3131,9 +3151,9 @@ with gr.Blocks(title="Clinical AI Workspace", theme=gr.themes.Soft()) as demo:
         guarded(apply_his_records, workspace=True),
         inputs=[browser_session, user_state, workspace_user_state, selected_case_id, his_payload,
             history1, outpatient1, emergency1, consult1, labs1,
-            history2, outpatient2, emergency2, consult2, labs2, admission_date2],
+            history2, outpatient2, emergency2, consult2, labs2, admission_date2, diagnosis2],
         outputs=[history1, outpatient1, emergency1, consult1, labs1,
-            history2, outpatient2, emergency2, consult2, labs2, admission_date2,
+            history2, outpatient2, emergency2, consult2, labs2, admission_date2, diagnosis2,
             case_summary, his_import_status, his_payload, session_status],
     )
     load_case_btn.click(
