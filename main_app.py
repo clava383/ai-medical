@@ -2303,16 +2303,34 @@ def apply_his_records(username, case_id, raw_payload, *visible_fields):
                 stage[k] = val
                 merged[i] = val
             applied.append(k)
-        if "history_text" in applied and "latest_admission_length" in payload:
-            dx = extract_prior_discharge_diagnosis(latest) if latest else ""
-            if dx:
-                if any(str(x or "").strip() not in ("", dx) for x in (s2.get("diagnosis"), merged[2 * len(keys) + 1])):
-                    skipped.append("diagnosis (已有內容)")
-                else:
-                    s2["diagnosis"] = merged[2 * len(keys) + 1] = dx
-                    applied.append("diagnosis (上次出院診斷，需人工核對)")
+        if "history_text" in applied or "outpatient_notes" in applied:
+            # Use the actual Stage 2 values, not an incoming record that was rejected.
+            def effective_field(key):
+                saved = str(s2.get(key) or "").strip()
+                shown = str(merged[len(keys) + keys.index(key)] or "").strip()
+                if saved and shown and saved != shown:
+                    return None
+                return shown or saved
+            history_source = effective_field("history_text")
+            opd_source = effective_field("outpatient_notes")
+            if any(str(x or "").strip() for x in (s2.get("diagnosis"), merged[2 * len(keys) + 1])):
+                skipped.append("diagnosis (已有內容，保留)")
+            elif history_source is None or opd_source is None:
+                skipped.append("diagnosis (已儲存與畫面來源不一致，請核對)")
             else:
-                skipped.append("diagnosis (多份病摘或無明確出院診斷，請人工核對)")
+                # The connector's explicit latest-stay prefix is authoritative when present.
+                prior = (latest if "history_text" in applied and "latest_admission_length" in payload
+                         else latest_history_for_diagnosis(history_source))
+                dx = extract_prior_discharge_diagnosis(prior)
+                source = "上次出院診斷"
+                if not dx:
+                    dx = extract_opd_diagnoses(opd_source)
+                    source = "門診 Diagnosis 原文"
+                if dx:
+                    s2["diagnosis"] = merged[2 * len(keys) + 1] = dx
+                    applied.append(f"diagnosis ({source}，需人工核對 Active/Underlying)")
+                else:
+                    skipped.append("diagnosis (無可確認出院或門診診斷，請人工核對)")
         if applied:
             c.setdefault("his_import_log", []).append({"time": now_iso(), "source": "HIS Connector", "fields": applied[:]})
             c["his_import_log"] = c["his_import_log"][-50:]
@@ -2388,11 +2406,68 @@ def extract_prior_discharge_diagnosis(history):
     return "\n".join(block).strip()
 
 
-def stage2_suggestions(history, checklist, current_history="", current_pe="", current_dx=""):
+# Connector emits dated sections in a stable, explicit format. Do not treat
+# Assessment, Planning or medications as diagnoses, or fabricate a grouping.
+_OPD_RECORD_HEADER = re.compile(r"^=== OPD (\d{4}-\d{2}-\d{2}) ===$")
+_ADMISSION_RECORD_HEADER = re.compile(r"^=== Admission (\d{4}-\d{2}-\d{2}) → (\d{4}-\d{2}-\d{2}) ===$")
+_OPD_SECTION_LABELS = {"病人基本資料", "Subjective", "Objective", "Assessment", "Diagnosis", "Planning", "Medication", "Orders", "Future schedule"}
+
+
+def latest_history_for_diagnosis(history):
+    text = (history or "").strip()
+    lines = text.splitlines()
+    starts = [(i, _ADMISSION_RECORD_HEADER.fullmatch(line.strip())) for i, line in enumerate(lines) if _ADMISSION_RECORD_HEADER.fullmatch(line.strip())]
+    if not starts:
+        return text  # Legacy manually pasted single summary; extractor rejects multiple headings.
+    latest = max(m.group(2) for _, m in starts)
+    hits = [j for j, (_, m) in enumerate(starts) if m.group(2) == latest]
+    if len(hits) != 1:
+        return ""
+    j = hits[0]
+    start = starts[j][0]
+    end = starts[j+1][0] if j+1 < len(starts) else len(lines)
+    block = lines[start:end]
+    if sum(line.strip() == "出院病摘" for line in block) != 1:
+        return ""
+    return "\n".join(block)
+
+
+def extract_opd_diagnoses(outpatient_notes):
+    """Copy exact Diagnosis sections from all mapped OPD visits; deduplicate identical blocks only."""
+    blocks = []
+    seen = set()
+    active = False
+    current = []
+    in_visit = False
+    def flush():
+        value = "\n".join(current).strip()
+        if value and value not in seen:
+            blocks.append(value)
+            seen.add(value)
+        current.clear()
+    for line in (outpatient_notes or "").splitlines():
+        key = line.strip()
+        if _OPD_RECORD_HEADER.fullmatch(key):
+            flush(); in_visit = True; active = False
+        elif key.startswith("===") and key.endswith("==="):
+            flush(); in_visit = False; active = False
+        elif key in _OPD_SECTION_LABELS:
+            flush(); active = in_visit and key == "Diagnosis"
+        elif active:
+            current.append(line)
+    flush()
+    return "\n\n".join(blocks)
+
+
+def seed_stage2_diagnosis(history, outpatient_notes):
+    return extract_prior_discharge_diagnosis(latest_history_for_diagnosis(history)) or extract_opd_diagnoses(outpatient_notes)
+
+
+def stage2_suggestions(history, checklist, current_history="", current_pe="", current_dx="", outpatient_notes=""):
     return (
         current_history if (current_history or "").strip() else make_pending_checklist(checklist, "Case-specific Questions"),
         current_pe if (current_pe or "").strip() else make_pending_checklist(checklist, "Focused PE Checklist"),
-        current_dx if (current_dx or "").strip() else extract_prior_discharge_diagnosis(history),
+        current_dx if (current_dx or "").strip() else seed_stage2_diagnosis(history, outpatient_notes),
     )
 
 
@@ -2430,7 +2505,7 @@ Labs / imaging:
         "[Admission Checklist 入院前檢查清單]\n" + (checklist_output or "")
     ).strip()
 
-    diagnosis = current_dx if (current_dx or "").strip() else extract_prior_discharge_diagnosis(history_text)
+    diagnosis = current_dx if (current_dx or "").strip() else seed_stage2_diagnosis(history_text, outpatient_notes)
     def save_stage1(c):
         # Do not modify Additional History or PE until the user explicitly copies.
         c["admission"]["stage2"]["diagnosis"] = diagnosis
@@ -2725,7 +2800,7 @@ Additional info:
 # Cross-fill helpers
 # =========================================================
 def copy_stage1_to_stage2(chief, purpose, history, outpatient_notes, emergency_notes, consult_notes, timeline_text, labs, treatment_records, checklist, current_history, current_pe, current_dx):
-    return chief, purpose, history, outpatient_notes, emergency_notes, consult_notes, timeline_text, labs, treatment_records, *stage2_suggestions(history, checklist, current_history, current_pe, current_dx)
+    return chief, purpose, history, outpatient_notes, emergency_notes, consult_notes, timeline_text, labs, treatment_records, *stage2_suggestions(history, checklist, current_history, current_pe, current_dx, outpatient_notes)
 
 
 def copy_weekly_to_discharge(weekly_output):
@@ -2934,7 +3009,7 @@ with gr.Blocks(title="Clinical AI Workspace", theme=gr.themes.Soft()) as demo:
             register_status = gr.Markdown("")
 
     with gr.Column(visible=False, elem_id="clinical-workspace-panel") as app_panel:
-        gr.Markdown("# Clinical AI Workspace v9.6.5", elem_id="clinical-workspace-top")
+        gr.Markdown("# Clinical AI Workspace v9.6.6", elem_id="clinical-workspace-top")
 
         with gr.Row(equal_height=False):
             with gr.Column(scale=1, min_width=340):
