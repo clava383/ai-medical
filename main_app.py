@@ -148,12 +148,13 @@ def sort_timeline_text(timeline_text: str) -> str:
     return "\n".join(ordered)
 
 
-def build_timeline_source_text(history_text: str, outpatient_notes: str, emergency_notes: str, consult_notes: str, additional_history: str = "", extra_recent_history: str = "") -> str:
+def build_timeline_source_text(history_text: str, outpatient_notes: str, emergency_notes: str, consult_notes: str, additional_history: str = "", extra_recent_history: str = "", treatment_records: str = "") -> str:
     sections = [
         ("Known history / previous admission records (background; NOT this admission unless explicitly dated)", history_text),
         ("Outpatient notes / OPD record (must preserve visit date and outpatient physician if provided)", outpatient_notes),
         ("Emergency department notes / ER record", emergency_notes),
         ("Consultation notes (must preserve consultation date/time and specialty)", consult_notes),
+        ("Surgical / Treatment Records (preserve event dates, distinguish planned versus performed; undated stays undated; partial report is not complete)", treatment_records),
         ("Additional history obtained", additional_history),
         ("Extra recent pre-admission history (must preserve dates and integrate chronologically)", extra_recent_history),
     ]
@@ -190,11 +191,11 @@ def empty_case_form():
 
 
 def empty_stage1():
-    return "", "", "", "", "", "", "", "", ""
+    return "", "", "", "", "", "", "", "", "", ""
 
 
 def empty_stage2():
-    return "", "", "", "", "", "", "", "", "", "", "", "", "", ""
+    return "", "", "", "", "", "", "", "", "", "", "", "", "", "", ""
 
 
 def empty_weekly():
@@ -233,6 +234,7 @@ def default_case_record(mrn: str, name: str, age: str, sex: str) -> dict:
                 "emergency_notes": "",
                 "consult_notes": "",
                 "labs": "",
+                "treatment_records": "",
                 "timeline_output": "",
                 "checklist_output": "",
                 "output": "",
@@ -246,6 +248,7 @@ def default_case_record(mrn: str, name: str, age: str, sex: str) -> dict:
                 "consult_notes": "",
                 "timeline_text": "",
                 "labs": "",
+                "treatment_records": "",
                 "additional_history": "",
                 "pe_findings": "",
                 "extra_data": "",
@@ -1383,6 +1386,40 @@ SESSION_COUNTDOWN_JS = r"""() => {
     return [];
 }"""
 
+BACK_TO_TOP_JS = r"""() => {
+    if (window.__clinicalBackToTopCleanup) window.__clinicalBackToTopCleanup();
+    const root = document.querySelector('gradio-app');
+    const find = id => document.getElementById(id) || root?.shadowRoot?.getElementById(id);
+    const button = document.createElement('button');
+    button.id = 'clinical-back-to-top'; button.type = 'button'; button.textContent = '↑';
+    button.title = '回到網頁頂端'; button.setAttribute('aria-label', '回到網頁頂端');
+    button.style.cssText = 'position:fixed;right:18px;bottom:18px;z-index:1000;width:44px;height:44px;border:1px solid #64748b;border-radius:50%;background:#334155;color:white;font-size:23px;line-height:1;box-shadow:0 2px 8px #0003;cursor:pointer;display:none;';
+    document.body.append(button);
+    const update = () => {
+        const top = find('clinical-workspace-top');
+        button.style.display = top?.getClientRects().length && (top.getBoundingClientRect().top < -120 || window.scrollY > 200) ? 'block' : 'none';
+    };
+    button.addEventListener('click', () => {
+        const top = find('clinical-workspace-top');
+        if (!top?.getClientRects().length) return;
+        const behavior = window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth';
+        top.scrollIntoView({behavior, block:'start'});
+        window.scrollTo({top:0, behavior});
+    });
+    window.addEventListener('scroll', update, true);
+    window.addEventListener('resize', update);
+    // Gradio toggles panel visibility on login/logout.
+    const panel = find('clinical-workspace-panel');
+    const observer = new MutationObserver(update);
+    if (panel) observer.observe(panel, {attributes:true, attributeFilter:['class','style','hidden']});
+    update();
+    window.__clinicalBackToTopCleanup = () => {
+        observer.disconnect(); window.removeEventListener('scroll', update, true);
+        window.removeEventListener('resize', update); button.remove();
+    };
+    return [];
+}"""
+
 def require_user(username: str) -> str:
     username = (username or "").strip()
     if not username:
@@ -2055,8 +2092,8 @@ def load_selected_case(username, case_id):
     return (
         case["id"],
         patient_summary_md(case),
-        s1["chief_complaint"], s1["admission_purpose"], s1["history_text"], s1.get("outpatient_notes", ""), s1.get("emergency_notes", ""), s1.get("consult_notes", ""), s1["labs"], s1.get("timeline_output", ""), s1.get("checklist_output", s1.get("output", "")),
-        s2["chief_complaint"], s2["admission_purpose"], s2["history_text"], s2.get("outpatient_notes", ""), s2.get("emergency_notes", ""), s2.get("consult_notes", ""), s2.get("timeline_text", ""), s2["labs"], s2["additional_history"], s2["pe_findings"], s2["extra_data"], s2.get("admission_date", ""), s2.get("diagnosis", ""), s2["output"],
+        s1["chief_complaint"], s1["admission_purpose"], s1["history_text"], s1.get("outpatient_notes", ""), s1.get("emergency_notes", ""), s1.get("consult_notes", ""), s1["labs"], s1.get("treatment_records", ""), s1.get("timeline_output", ""), s1.get("checklist_output", s1.get("output", "")),
+        s2["chief_complaint"], s2["admission_purpose"], s2["history_text"], s2.get("outpatient_notes", ""), s2.get("emergency_notes", ""), s2.get("consult_notes", ""), s2.get("timeline_text", ""), s2["labs"], s2.get("treatment_records", ""), s2["additional_history"], s2["pe_findings"], s2["extra_data"], s2.get("admission_date", ""), s2.get("diagnosis", ""), s2["output"],
         weekly.get("week_range", ""), weekly.get("assessment", weekly.get("events", "")), weekly.get("lab", ""), weekly.get("exam_results", ""), weekly.get("previous_weekly", ""), weekly.get("output", ""),
         auto_discharge_weekly, discharge["final_events"], discharge.get("discharge_date", ""), discharge["output"],
         auto_or_history, orb["meds"], orb["surgery"], orb["extra"], orb["output"],
@@ -2129,8 +2166,8 @@ def delete_case(username, case_id, status_filter, keyword):
 def save_workspace(
     username,
     case_id,
-    chief1, purpose1, history1, outpatient1, emergency1, consult1, labs1, timeline1, checklist1,
-    chief2, purpose2, history2, outpatient2, emergency2, consult2, timeline2, labs2, add_hist, pe2, extra2, admission_date2, diagnosis2, output2,
+    chief1, purpose1, history1, outpatient1, emergency1, consult1, labs1, treatment1, timeline1, checklist1,
+    chief2, purpose2, history2, outpatient2, emergency2, consult2, timeline2, labs2, treatment2, add_hist, pe2, extra2, admission_date2, diagnosis2, output2,
     weekly_week_range, weekly_assessment, weekly_lab, weekly_exam, weekly_prev, weekly_out,
     discharge_weekly, discharge_events, discharge_date_box, discharge_out,
     or_history, or_meds, or_surgery, or_extra, or_out,
@@ -2150,6 +2187,7 @@ def save_workspace(
                 "emergency_notes": emergency1,
                 "consult_notes": consult1,
                 "labs": labs1,
+                "treatment_records": treatment1,
                 "timeline_output": sort_timeline_text(timeline1),
                 "checklist_output": checklist1,
                 "output": (
@@ -2166,6 +2204,7 @@ def save_workspace(
                 "consult_notes": consult2,
                 "timeline_text": sort_timeline_text(timeline2),
                 "labs": labs2,
+                "treatment_records": treatment2,
                 "additional_history": add_hist,
                 "pe_findings": pe2,
                 "extra_data": extra2,
@@ -2220,7 +2259,7 @@ def apply_his_records(username, case_id, raw_payload, *visible_fields):
     if payload.get("case_id") != case_id or payload.get("mrn") != case.get("mrn") or case.get("status") != "active":
         raise gr.Error("Case ID、MRN 或住院狀態不相符，停止匯入。")
     records = payload.get("records")
-    keys = ("history_text", "outpatient_notes", "emergency_notes", "consult_notes", "labs")
+    keys = ("history_text", "outpatient_notes", "emergency_notes", "consult_notes", "labs", "treatment_records")
     allowed = set(keys) | {"admission_date"}
     if not isinstance(records, dict) or not records or set(records) - allowed or any(not isinstance(v, str) for v in records.values()):
         raise gr.Error("病歷匯入欄位不符。")
@@ -2233,7 +2272,7 @@ def apply_his_records(username, case_id, raw_payload, *visible_fields):
     if latest and (not re.match(r"^=== Admission \d{4}-\d{2}-\d{2} → \d{4}-\d{2}-\d{2} ===\n", latest) or
                    "\n\n=== Admission " in latest or (n < len(history) and not history[n:].startswith("\n\n=== Admission "))):
         raise gr.Error("最新住院病摘與 Known History 不符。")
-    if len(visible_fields) != 12:
+    if len(visible_fields) != 2 * len(keys) + 2:
         raise gr.Error("表單版本不符。")
     if not any(v.strip() for v in records.values()):
         raise gr.Error("沒有可匯入的病歷內容。")
@@ -2253,10 +2292,10 @@ def apply_his_records(username, case_id, raw_payload, *visible_fields):
                 except ValueError:
                     skipped.append(k + " (日期格式不符)")
                     continue
-                targets = [(s2, 10)]
+                targets = [(s2, 2 * len(keys))]
             else:
                 i = keys.index(k)
-                targets = [(s1, i), (s2, i+5)]
+                targets = [(s1, i), (s2, i+len(keys))]
             if any(any(str(x or "").strip() not in ("", val) for x in (stage.get(k), merged[i])) for stage, i in targets):
                 skipped.append(k + " (已有內容)")
                 continue
@@ -2267,10 +2306,10 @@ def apply_his_records(username, case_id, raw_payload, *visible_fields):
         if "history_text" in applied and "latest_admission_length" in payload:
             dx = extract_prior_discharge_diagnosis(latest) if latest else ""
             if dx:
-                if any(str(x or "").strip() not in ("", dx) for x in (s2.get("diagnosis"), merged[11])):
+                if any(str(x or "").strip() not in ("", dx) for x in (s2.get("diagnosis"), merged[2 * len(keys) + 1])):
                     skipped.append("diagnosis (已有內容)")
                 else:
-                    s2["diagnosis"] = merged[11] = dx
+                    s2["diagnosis"] = merged[2 * len(keys) + 1] = dx
                     applied.append("diagnosis (上次出院診斷，需人工核對)")
             else:
                 skipped.append("diagnosis (多份病摘或無明確出院診斷，請人工核對)")
@@ -2357,9 +2396,9 @@ def stage2_suggestions(history, checklist, current_history="", current_pe="", cu
     )
 
 
-def admission_stage1(username, case_id, chief_complaint, admission_purpose, history_text, outpatient_notes, emergency_notes, consult_notes, labs, current_dx):
+def admission_stage1(username, case_id, chief_complaint, admission_purpose, history_text, outpatient_notes, emergency_notes, consult_notes, labs, treatment_records, current_dx):
     case = require_case(username, case_id)
-    timeline_source = build_timeline_source_text(history_text, outpatient_notes, emergency_notes, consult_notes)
+    timeline_source = build_timeline_source_text(history_text, outpatient_notes, emergency_notes, consult_notes, treatment_records=treatment_records)
     user_input = f"""
 Chief complaint: {chief_complaint}
 
@@ -2377,7 +2416,7 @@ Emergency department notes / ER record:
 Consultation notes / Consult record (include date/time and specialty; may contain multiple consults):
 {consult_notes}
 
-All timeline source material to integrate and sort chronologically:
+All timeline source material to integrate and sort chronologically (including Surgical / Treatment Records when supplied; do not treat planned therapy as performed, undated events as dated, or partial reports as complete):
 {timeline_source}
 
 Labs / imaging:
@@ -2404,6 +2443,7 @@ Labs / imaging:
                 "emergency_notes": emergency_notes,
                 "consult_notes": consult_notes,
                 "labs": labs,
+                "treatment_records": treatment_records,
                 "timeline_output": timeline_output,
                 "checklist_output": checklist_output,
                 "output": combined_output,
@@ -2429,13 +2469,13 @@ def repeat_tentative_diagnosis(result, active, underlying):
     return result.rstrip() + replacement.rstrip()
 
 
-def admission_stage2(username, case_id, chief_complaint, admission_purpose, history_text, outpatient_notes, emergency_notes, consult_notes, timeline_text, labs, additional_history, pe_findings, extra_data, admission_date, diagnosis_text):
+def admission_stage2(username, case_id, chief_complaint, admission_purpose, history_text, outpatient_notes, emergency_notes, consult_notes, timeline_text, labs, treatment_records, additional_history, pe_findings, extra_data, admission_date, diagnosis_text):
     case = require_case(username, case_id)
 
     confirmed_history = confirmed_checklist_text(additional_history)
     confirmed_pe = confirmed_checklist_text(pe_findings)
     timeline_source = build_timeline_source_text(
-        history_text, outpatient_notes, emergency_notes, consult_notes, confirmed_history, extra_data
+        history_text, outpatient_notes, emergency_notes, consult_notes, confirmed_history, extra_data, treatment_records=treatment_records
     )
     timeline_text = sort_timeline_text(timeline_text)
 
@@ -2483,7 +2523,7 @@ Consultation notes / Consult record (include date/time and specialty; may contai
 Current history timeline generated in Stage 1:
 {timeline_text}
 
-All source material for chronological integration:
+All source material for chronological integration (including Surgical / Treatment Records when supplied; distinguish planned versus performed, do not invent dates or missing pages):
 {timeline_source}
 
 Labs / imaging:
@@ -2529,6 +2569,7 @@ Manual diagnosis seed / editable diagnosis:
                 "consult_notes": consult_notes,
                 "timeline_text": timeline_text,
                 "labs": labs,
+                "treatment_records": treatment_records,
                 "additional_history": additional_history,
                 "pe_findings": pe_findings,
                 "extra_data": extra_data,
@@ -2683,8 +2724,8 @@ Additional info:
 # =========================================================
 # Cross-fill helpers
 # =========================================================
-def copy_stage1_to_stage2(chief, purpose, history, outpatient_notes, emergency_notes, consult_notes, timeline_text, labs, checklist, current_history, current_pe, current_dx):
-    return chief, purpose, history, outpatient_notes, emergency_notes, consult_notes, timeline_text, labs, *stage2_suggestions(history, checklist, current_history, current_pe, current_dx)
+def copy_stage1_to_stage2(chief, purpose, history, outpatient_notes, emergency_notes, consult_notes, timeline_text, labs, treatment_records, checklist, current_history, current_pe, current_dx):
+    return chief, purpose, history, outpatient_notes, emergency_notes, consult_notes, timeline_text, labs, treatment_records, *stage2_suggestions(history, checklist, current_history, current_pe, current_dx)
 
 
 def copy_weekly_to_discharge(weekly_output):
@@ -2892,8 +2933,8 @@ with gr.Blocks(title="Clinical AI Workspace", theme=gr.themes.Soft()) as demo:
             register_btn = gr.Button("Register")
             register_status = gr.Markdown("")
 
-    with gr.Column(visible=False) as app_panel:
-        gr.Markdown("# Clinical AI Workspace")
+    with gr.Column(visible=False, elem_id="clinical-workspace-panel") as app_panel:
+        gr.Markdown("# Clinical AI Workspace v9.6.5", elem_id="clinical-workspace-top")
 
         with gr.Row(equal_height=False):
             with gr.Column(scale=1, min_width=340):
@@ -2941,7 +2982,7 @@ with gr.Blocks(title="Clinical AI Workspace", theme=gr.themes.Soft()) as demo:
                 case_status_message = gr.Markdown("", elem_id="his-case-status")
                 import_records_btn = gr.Button("Import Medical Records", elem_id="his-import-records")
                 his_import_status = gr.Markdown("Portal Import Status：等待 Portal Connector。" if HIS_RECORD_IMPORT_ENABLED else "Portal Import Status：病歷匯入未啟用（須院方核准）。", elem_id="his-record-status")
-                gr.HTML('<span id="his-v05-approval" data-enabled="' + ("1" if HIS_RECORD_IMPORT_ENABLED else "0") + '"></span>')
+                gr.HTML('<span id="his-v05-approval" data-treatment="1" data-enabled="' + ("1" if HIS_RECORD_IMPORT_ENABLED else "0") + '"></span>')
                 with gr.Accordion("Portal Connector bridge（核對 JSON 後手動匯入）", open=HIS_RECORD_IMPORT_ENABLED):
                     his_receipt = gr.Textbox(label="Last created case receipt", interactive=False, elem_id="his-created-receipt")
                     his_payload = gr.Textbox(label="Import payload (JSON)", lines=3, elem_id="his-import-payload")
@@ -2958,6 +2999,7 @@ with gr.Blocks(title="Clinical AI Workspace", theme=gr.themes.Soft()) as demo:
                         emergency1 = gr.Textbox(label="Emergency Notes / ER Record（急診紀錄）", lines=6, elem_id="his-stage1-er")
                         consult1 = gr.Textbox(label="Consultation Notes / Consult Record（照會紀錄：請含時間與科別）", lines=6, elem_id="his-stage1-consult")
                         labs1 = gr.Textbox(label="Labs / Imaging (brief)", lines=5, elem_id="his-stage1-labs")
+                        treatment1 = gr.Textbox(label="Surgical / Treatment Records（手術／導管／化療／放療）", lines=6, elem_id="his-stage1-treatment")
 
                         with gr.Row():
                             btn1 = gr.Button("Generate Interview Guide")
@@ -2977,6 +3019,7 @@ with gr.Blocks(title="Clinical AI Workspace", theme=gr.themes.Soft()) as demo:
                         consult2 = gr.Textbox(label="Consultation Notes / Consult Record（照會紀錄：請含時間與科別）", lines=6, elem_id="his-stage2-consult")
                         timeline2 = gr.Textbox(label="Current History Timeline", lines=6, elem_id="his-stage2-timeline")
                         labs2 = gr.Textbox(label="Labs / Imaging", lines=5, elem_id="his-stage2-labs")
+                        treatment2 = gr.Textbox(label="Surgical / Treatment Records（手術／導管／化療／放療）", lines=6, elem_id="his-stage2-treatment")
                         gr.Markdown("按 Copy Stage 1 Inputs to Stage 2 後帶入的追問及 PE 項目：請於每行 Answer: 後補上已確認的結果，或直接改寫成確認後的病史／PE。空白 Answer 不會作為病歷事實。")
                         add_hist = gr.Textbox(label="Additional History Obtained", lines=5, elem_id="his-stage2-additional")
                         pe2 = gr.Textbox(label="Physical Examination Findings（本次入院 PE）", lines=5, elem_id="his-stage2-pe")
@@ -3047,8 +3090,11 @@ with gr.Blocks(title="Clinical AI Workspace", theme=gr.themes.Soft()) as demo:
         inputs=[register_username, register_password, register_password_confirm],
         outputs=[register_status, login_username, register_password, register_password_confirm],
     )
-    login_btn.click(
-        login_user,
+    gr.on(
+        triggers=[login_btn.click, login_username.submit, login_password.submit],
+        fn=login_user,
+        trigger_mode="once",
+        concurrency_limit=1,
         inputs=[login_username, login_password, browser_session],
         outputs=[browser_session, user_state, workspace_user_state, current_user_banner, login_panel, app_panel, case_selector, case_list_preview, selected_case_id, login_status, login_username, login_password, admin_panel, admin_user_selector, admin_user_summary, admin_user_json, admin_cases_json, admin_status, session_timer, renew_btn, session_status],
     )
@@ -3059,6 +3105,7 @@ with gr.Blocks(title="Clinical AI Workspace", theme=gr.themes.Soft()) as demo:
         queue=False,
     )
     demo.load(fn=None, inputs=None, outputs=None, js=SESSION_COUNTDOWN_JS, queue=False)
+    demo.load(fn=None, inputs=None, outputs=None, js=BACK_TO_TOP_JS, queue=False)
     session_timer.tick(check_session_timer, inputs=[browser_session, user_state, session_status], outputs=[session_status, session_timer], queue=False, show_progress="hidden")
     renew_btn.click(renew_login, inputs=[browser_session, user_state], outputs=[session_status], queue=False)
     logout_btn.click(
@@ -3067,8 +3114,8 @@ with gr.Blocks(title="Clinical AI Workspace", theme=gr.themes.Soft()) as demo:
         outputs=[
             browser_session, user_state, workspace_user_state, current_user_banner, login_panel, app_panel, case_selector, case_list_preview,
             selected_case_id, login_status, case_summary,
-            chief1, purpose1, history1, outpatient1, emergency1, consult1, labs1, timeline1, output1,
-            chief2, purpose2, history2, outpatient2, emergency2, consult2, timeline2, labs2, add_hist, pe2, extra2, admission_date2, diagnosis2, output2,
+            chief1, purpose1, history1, outpatient1, emergency1, consult1, labs1, treatment1, timeline1, output1,
+            chief2, purpose2, history2, outpatient2, emergency2, consult2, timeline2, labs2, treatment2, add_hist, pe2, extra2, admission_date2, diagnosis2, output2,
             weekly_week_range, weekly_assessment, weekly_lab, weekly_exam, weekly_prev, weekly_out,
             discharge_weekly, discharge_events, discharge_date_box, discharge_out,
             or_history, or_meds, or_surgery, or_extra, or_out,
@@ -3082,8 +3129,8 @@ with gr.Blocks(title="Clinical AI Workspace", theme=gr.themes.Soft()) as demo:
         outputs=[
             browser_session, user_state, workspace_user_state, current_user_banner, login_panel, app_panel, case_selector, case_list_preview,
             selected_case_id, login_status, case_summary,
-            chief1, purpose1, history1, outpatient1, emergency1, consult1, labs1, timeline1, output1,
-            chief2, purpose2, history2, outpatient2, emergency2, consult2, timeline2, labs2, add_hist, pe2, extra2, admission_date2, diagnosis2, output2,
+            chief1, purpose1, history1, outpatient1, emergency1, consult1, labs1, treatment1, timeline1, output1,
+            chief2, purpose2, history2, outpatient2, emergency2, consult2, timeline2, labs2, treatment2, add_hist, pe2, extra2, admission_date2, diagnosis2, output2,
             weekly_week_range, weekly_assessment, weekly_lab, weekly_exam, weekly_prev, weekly_out,
             discharge_weekly, discharge_events, discharge_date_box, discharge_out,
             or_history, or_meds, or_surgery, or_extra, or_out,
@@ -3136,8 +3183,8 @@ with gr.Blocks(title="Clinical AI Workspace", theme=gr.themes.Soft()) as demo:
         inputs=[browser_session, user_state, workspace_user_state, new_mrn, new_name, new_age, new_sex, status_filter, case_search],
         outputs=[case_selector, case_list_preview, selected_case_id, case_summary, new_mrn, new_name, new_age, new_sex, case_status_message,
             status_filter, case_search, his_receipt,
-            chief1, purpose1, history1, outpatient1, emergency1, consult1, labs1, timeline1, output1,
-            chief2, purpose2, history2, outpatient2, emergency2, consult2, timeline2, labs2, add_hist, pe2, extra2, admission_date2, diagnosis2, output2,
+            chief1, purpose1, history1, outpatient1, emergency1, consult1, labs1, treatment1, timeline1, output1,
+            chief2, purpose2, history2, outpatient2, emergency2, consult2, timeline2, labs2, treatment2, add_hist, pe2, extra2, admission_date2, diagnosis2, output2,
             weekly_week_range, weekly_assessment, weekly_lab, weekly_exam, weekly_prev, weekly_out,
             discharge_weekly, discharge_events, discharge_date_box, discharge_out,
             or_history, or_meds, or_surgery, or_extra, or_out,
@@ -3150,10 +3197,10 @@ with gr.Blocks(title="Clinical AI Workspace", theme=gr.themes.Soft()) as demo:
     his_apply_btn.click(
         guarded(apply_his_records, workspace=True),
         inputs=[browser_session, user_state, workspace_user_state, selected_case_id, his_payload,
-            history1, outpatient1, emergency1, consult1, labs1,
-            history2, outpatient2, emergency2, consult2, labs2, admission_date2, diagnosis2],
-        outputs=[history1, outpatient1, emergency1, consult1, labs1,
-            history2, outpatient2, emergency2, consult2, labs2, admission_date2, diagnosis2,
+            history1, outpatient1, emergency1, consult1, labs1, treatment1,
+            history2, outpatient2, emergency2, consult2, labs2, treatment2, admission_date2, diagnosis2],
+        outputs=[history1, outpatient1, emergency1, consult1, labs1, treatment1,
+            history2, outpatient2, emergency2, consult2, labs2, treatment2, admission_date2, diagnosis2,
             case_summary, his_import_status, his_payload, session_status],
     )
     load_case_btn.click(
@@ -3161,8 +3208,8 @@ with gr.Blocks(title="Clinical AI Workspace", theme=gr.themes.Soft()) as demo:
         inputs=[browser_session, user_state, workspace_user_state, case_selector],
         outputs=[
             selected_case_id, case_summary,
-            chief1, purpose1, history1, outpatient1, emergency1, consult1, labs1, timeline1, output1,
-            chief2, purpose2, history2, outpatient2, emergency2, consult2, timeline2, labs2, add_hist, pe2, extra2, admission_date2, diagnosis2, output2,
+            chief1, purpose1, history1, outpatient1, emergency1, consult1, labs1, treatment1, timeline1, output1,
+            chief2, purpose2, history2, outpatient2, emergency2, consult2, timeline2, labs2, treatment2, add_hist, pe2, extra2, admission_date2, diagnosis2, output2,
             weekly_week_range, weekly_assessment, weekly_lab, weekly_exam, weekly_prev, weekly_out,
             discharge_weekly, discharge_events, discharge_date_box, discharge_out,
             or_history, or_meds, or_surgery, or_extra, or_out,
@@ -3180,8 +3227,8 @@ with gr.Blocks(title="Clinical AI Workspace", theme=gr.themes.Soft()) as demo:
         inputs=[browser_session, user_state, workspace_user_state, case_selector],
         outputs=[
             selected_case_id, case_summary,
-            chief1, purpose1, history1, outpatient1, emergency1, consult1, labs1, timeline1, output1,
-            chief2, purpose2, history2, outpatient2, emergency2, consult2, timeline2, labs2, add_hist, pe2, extra2, admission_date2, diagnosis2, output2,
+            chief1, purpose1, history1, outpatient1, emergency1, consult1, labs1, treatment1, timeline1, output1,
+            chief2, purpose2, history2, outpatient2, emergency2, consult2, timeline2, labs2, treatment2, add_hist, pe2, extra2, admission_date2, diagnosis2, output2,
             weekly_week_range, weekly_assessment, weekly_lab, weekly_exam, weekly_prev, weekly_out,
             discharge_weekly, discharge_events, discharge_date_box, discharge_out,
             or_history, or_meds, or_surgery, or_extra, or_out,
@@ -3193,8 +3240,8 @@ with gr.Blocks(title="Clinical AI Workspace", theme=gr.themes.Soft()) as demo:
     save_workspace_btn.click(
         guarded(save_workspace, workspace=True),
         inputs=[browser_session, user_state, workspace_user_state, selected_case_id,
-            chief1, purpose1, history1, outpatient1, emergency1, consult1, labs1, timeline1, output1,
-            chief2, purpose2, history2, outpatient2, emergency2, consult2, timeline2, labs2, add_hist, pe2, extra2, admission_date2, diagnosis2, output2,
+            chief1, purpose1, history1, outpatient1, emergency1, consult1, labs1, treatment1, timeline1, output1,
+            chief2, purpose2, history2, outpatient2, emergency2, consult2, timeline2, labs2, treatment2, add_hist, pe2, extra2, admission_date2, diagnosis2, output2,
             weekly_week_range, weekly_assessment, weekly_lab, weekly_exam, weekly_prev, weekly_out,
             discharge_weekly, discharge_events, discharge_date_box, discharge_out,
             or_history, or_meds, or_surgery, or_extra, or_out,
@@ -3207,8 +3254,8 @@ with gr.Blocks(title="Clinical AI Workspace", theme=gr.themes.Soft()) as demo:
         inputs=[browser_session, user_state, workspace_user_state, selected_case_id],
         outputs=[
             selected_case_id, case_summary,
-            chief1, purpose1, history1, outpatient1, emergency1, consult1, labs1, timeline1, output1,
-            chief2, purpose2, history2, outpatient2, emergency2, consult2, timeline2, labs2, add_hist, pe2, extra2, admission_date2, diagnosis2, output2,
+            chief1, purpose1, history1, outpatient1, emergency1, consult1, labs1, treatment1, timeline1, output1,
+            chief2, purpose2, history2, outpatient2, emergency2, consult2, timeline2, labs2, treatment2, add_hist, pe2, extra2, admission_date2, diagnosis2, output2,
             weekly_week_range, weekly_assessment, weekly_lab, weekly_exam, weekly_prev, weekly_out,
             discharge_weekly, discharge_events, discharge_date_box, discharge_out,
             or_history, or_meds, or_surgery, or_extra, or_out,
@@ -3232,8 +3279,8 @@ with gr.Blocks(title="Clinical AI Workspace", theme=gr.themes.Soft()) as demo:
         inputs=[browser_session, user_state, workspace_user_state, selected_case_id, status_filter, case_search],
         outputs=[
             case_selector, case_list_preview, selected_case_id, case_summary,
-            chief1, purpose1, history1, outpatient1, emergency1, consult1, labs1, timeline1, output1,
-            chief2, purpose2, history2, outpatient2, emergency2, consult2, timeline2, labs2, add_hist, pe2, extra2, admission_date2, diagnosis2, output2,
+            chief1, purpose1, history1, outpatient1, emergency1, consult1, labs1, treatment1, timeline1, output1,
+            chief2, purpose2, history2, outpatient2, emergency2, consult2, timeline2, labs2, treatment2, add_hist, pe2, extra2, admission_date2, diagnosis2, output2,
             weekly_week_range, weekly_assessment, weekly_lab, weekly_exam, weekly_prev, weekly_out,
             discharge_weekly, discharge_events, discharge_date_box, discharge_out,
             or_history, or_meds, or_surgery, or_extra, or_out,
@@ -3244,22 +3291,22 @@ with gr.Blocks(title="Clinical AI Workspace", theme=gr.themes.Soft()) as demo:
 
     btn1.click(
         guarded(admission_stage1, workspace=True),
-        inputs=[browser_session, user_state, workspace_user_state, selected_case_id, chief1, purpose1, history1, outpatient1, emergency1, consult1, labs1, diagnosis2],
+        inputs=[browser_session, user_state, workspace_user_state, selected_case_id, chief1, purpose1, history1, outpatient1, emergency1, consult1, labs1, treatment1, diagnosis2],
         outputs=[timeline1, output1, case_summary, diagnosis2, session_status],
     )
-    btn1_clear.click(lambda: empty_stage1(), outputs=[chief1, purpose1, history1, outpatient1, emergency1, consult1, labs1, timeline1, output1])
+    btn1_clear.click(lambda: empty_stage1(), outputs=[chief1, purpose1, history1, outpatient1, emergency1, consult1, labs1, treatment1, timeline1, output1])
 
     btn_copy_to_stage2.click(
         copy_stage1_to_stage2,
-        inputs=[chief1, purpose1, history1, outpatient1, emergency1, consult1, timeline1, labs1, output1, add_hist, pe2, diagnosis2],
-        outputs=[chief2, purpose2, history2, outpatient2, emergency2, consult2, timeline2, labs2, add_hist, pe2, diagnosis2],
+        inputs=[chief1, purpose1, history1, outpatient1, emergency1, consult1, timeline1, labs1, treatment1, output1, add_hist, pe2, diagnosis2],
+        outputs=[chief2, purpose2, history2, outpatient2, emergency2, consult2, timeline2, labs2, treatment2, add_hist, pe2, diagnosis2],
     )
     btn2.click(
         guarded(admission_stage2, workspace=True),
-        inputs=[browser_session, user_state, workspace_user_state, selected_case_id, chief2, purpose2, history2, outpatient2, emergency2, consult2, timeline2, labs2, add_hist, pe2, extra2, admission_date2, diagnosis2],
+        inputs=[browser_session, user_state, workspace_user_state, selected_case_id, chief2, purpose2, history2, outpatient2, emergency2, consult2, timeline2, labs2, treatment2, add_hist, pe2, extra2, admission_date2, diagnosis2],
         outputs=[output2, case_summary, or_history, session_status],
     )
-    btn2_clear.click(lambda: empty_stage2(), outputs=[chief2, purpose2, history2, outpatient2, emergency2, consult2, timeline2, labs2, add_hist, pe2, extra2, admission_date2, diagnosis2, output2])
+    btn2_clear.click(lambda: empty_stage2(), outputs=[chief2, purpose2, history2, outpatient2, emergency2, consult2, timeline2, labs2, treatment2, add_hist, pe2, extra2, admission_date2, diagnosis2, output2])
 
     weekly_btn.click(
         guarded(weekly_summary, workspace=True),
