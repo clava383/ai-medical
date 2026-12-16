@@ -3042,18 +3042,35 @@ RETRIEVAL_CSS = """
 #his-workspace-retrieval-monitor button {padding:6px 12px; margin:5px 8px 0 0; border:1px solid var(--border-color-primary,#94a3b8); border-radius:6px; cursor:pointer;}
 #his-workspace-retrieval-monitor button:disabled {opacity:.5;cursor:default;}
 #his-monitor-issues {color:var(--body-text-color,#374151); border-left:3px solid #d97706; padding-left:10px;}
-.retrieval-axis {display:flex; justify-content:space-between; gap:2px; font-size:0.8rem; margin:0 0 4px; color:var(--body-text-color-subdued);}
-.retrieval-axis span {flex:1; text-align:center; white-space:nowrap;}
-.retrieval-slider input[type=range] {direction:rtl; width:100%;}
-.retrieval-slider input[type=number] {display:none !important;}
-.retrieval-slider .slider-number {display:none !important;}
-.retrieval-slider.encounter input[type=range] {accent-color:#d97706;}
-.retrieval-slider.treatment input[type=range] {accent-color:#059669;}
-.retrieval-slider.exam input[type=range] {accent-color:#2563eb;}
-.retrieval-group {font-weight:700; font-size:1.15rem; padding:6px 0;}
-.retrieval-group.encounter {color:#d97706;}
-.retrieval-group.treatment {color:#059669;}
-.retrieval-group.exam {color:#2563eb;}
+/* All nine ticks share the native range input's thumb-centre travel. */
+.retrieval-scale {gap:2px !important; padding:0 20px !important; min-width:0;}
+.retrieval-slider {padding:0 !important; margin:0 !important; border:0 !important; background:transparent !important; box-shadow:none !important; min-width:0 !important; width:100% !important; --retrieval-fill:#6366f1; --retrieval-track:#94a3b8;}
+.retrieval-slider .wrap, .retrieval-slider .slider_input_container {padding:0 !important; margin:0 !important; width:100% !important; gap:0 !important; box-sizing:border-box;}
+.retrieval-slider .min_value, .retrieval-slider .max_value, .retrieval-slider input[type=number], .retrieval-slider .slider-number {display:none !important;}
+.retrieval-slider .head {margin:0 !important;}
+.retrieval-slider input[type=range] {
+    direction:ltr !important; -webkit-appearance:none; appearance:none;
+    width:100% !important; min-width:0 !important; height:24px !important; margin:0 !important; padding:0 !important; border:0 !important; box-sizing:border-box;
+    background:linear-gradient(to right,var(--retrieval-fill) 0%,var(--retrieval-fill) var(--range_progress,0%),var(--retrieval-track) var(--range_progress,0%),var(--retrieval-track) 100%) center / calc(100% - 20px) 8px no-repeat !important;
+    cursor:pointer;
+}
+.retrieval-slider input[type=range]::-webkit-slider-runnable-track {height:8px !important; background:transparent !important; border:none !important;}
+.retrieval-slider input[type=range]::-webkit-slider-thumb {-webkit-appearance:none; appearance:none; width:20px !important; height:20px !important; box-sizing:border-box; margin-top:-6px !important; border:2px solid var(--retrieval-fill) !important; border-radius:50%; background:#fff !important;}
+.retrieval-slider input[type=range]::-moz-range-track {height:8px !important; background:transparent !important; border:none !important;}
+.retrieval-slider input[type=range]::-moz-range-progress {background:transparent !important;}
+.retrieval-slider input[type=range]::-moz-range-thumb {width:20px !important; height:20px !important; box-sizing:border-box; border:2px solid var(--retrieval-fill) !important; border-radius:50%; background:#fff !important;}
+.retrieval-slider input[type=range]:focus-visible {outline:2px solid var(--retrieval-fill) !important; outline-offset:3px;}
+.retrieval-slider.encounter {--retrieval-fill:#d97706;}
+.retrieval-slider.treatment {--retrieval-fill:#059669;}
+.retrieval-slider.exam {--retrieval-fill:#2563eb;}
+.retrieval-axis-host {padding:0 !important; margin:0 !important; border:0 !important; min-width:0 !important; width:100% !important;}
+.retrieval-axis {position:relative; display:flex; justify-content:space-between; margin:0 10px 5px; min-height:25px; font-size:0.78rem; color:var(--body-text-color-subdued);}
+.retrieval-axis > span {position:relative; flex:0 0 0; min-width:0; text-align:center; white-space:nowrap;}
+.retrieval-axis > span::before {content:""; position:absolute; width:1px; height:4px; background:currentColor; left:0; top:0;}
+.retrieval-axis > span > span {position:absolute; top:6px; left:0; transform:translateX(-50%);}
+.retrieval-group.encounter {border-left:4px solid #d97706 !important;}
+.retrieval-group.treatment {border-left:4px solid #059669 !important;}
+.retrieval-group.exam {border-left:4px solid #2563eb !important;}
 """
 
 
@@ -3201,7 +3218,7 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
             register_status = gr.Markdown("")
 
     with gr.Column(visible=False, elem_id="clinical-workspace-panel") as app_panel:
-        gr.Markdown("# Clinical AI Workspace v9.7.2", elem_id="clinical-workspace-top")
+        gr.Markdown("# Clinical AI Workspace v9.7.3", elem_id="clinical-workspace-top")
         retrieval_bridge = gr.HTML(retrieval_marker(None))
 
         with gr.Tabs():
@@ -3370,26 +3387,25 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
 
             with gr.Tab("⚙ 設定 Settings"):
                 gr.Markdown("## Portal 病歷擷取設定\n各帳號獨立儲存；設定在下次匯入時生效。已儲存的 Case 不受影響。\n急診照會沿用最新一次急診有照會醫囑時才擷取的規則；急診關閉時一併關閉。\n本版不簡化或摘要病歷內容。")
-                gr.Markdown("向左拉長擷取範圍，最右側為 OFF（不擷取）。每條滑桿獨立設定，只能選擇既有九個時間級距。")
+                gr.Markdown("向右拉長擷取範圍，最左側為 OFF（不擷取）。每條滑桿獨立設定，只能選擇既有九個時間級距。點選各分類標題可展開或收合。")
                 retrieval_control_map, retrieval_label_map = {}, {}
                 field_map = {key: (label, default) for key, label, default in RETRIEVAL_FIELDS}
-                axis = '<div class="retrieval-axis">' + ''.join(f'<span>{code}</span>' for code in reversed(RETRIEVAL_SLIDER_CODES)) + '</div>'
+                axis = '<div class="retrieval-axis" aria-hidden="true">' + ''.join(f'<span><span>{code}</span></span>' for code in RETRIEVAL_SLIDER_CODES) + '</div>'
                 for title, color, group in RETRIEVAL_GROUPS:
-                    with gr.Group():
-                        gr.HTML(f'<div class="retrieval-group {color}">{title}</div>')
+                    with gr.Accordion(title, open=True, elem_classes=["retrieval-group", color]):
                         for key in group:
                             label, default = field_map[key]
                             with gr.Row(equal_height=False):
                                 with gr.Column(scale=3, min_width=165):
                                     gr.Markdown(label)
-                                with gr.Column(scale=7, min_width=280):
-                                    control = gr.Slider(0, 8, value=RETRIEVAL_SLIDER_CODES.index(default), step=1, label=label, show_label=False, interactive=True, elem_id="retrieval-slider-"+key, elem_classes=["retrieval-slider", color])
-                                    gr.HTML(axis)
+                                with gr.Column(scale=7, min_width=320, elem_classes=["retrieval-scale"]):
+                                    control = gr.Slider(0, 8, value=RETRIEVAL_SLIDER_CODES.index(default), step=1, label=label, show_label=False, container=False, interactive=True, elem_id="retrieval-slider-"+key, elem_classes=["retrieval-slider", color])
+                                    gr.HTML(axis, elem_classes=["retrieval-axis-host"])
                                 with gr.Column(scale=1, min_width=75):
                                     caption = gr.Markdown("**" + RETRIEVAL_SLIDER_LABELS[RETRIEVAL_SLIDER_CODES.index(default)] + "**")
                             retrieval_control_map[key] = control
                             retrieval_label_map[key] = caption
-                            control.input(fn=None, inputs=[control], outputs=[caption], js="(v) => ['**' + " + json.dumps(RETRIEVAL_SLIDER_LABELS, ensure_ascii=False) + "[v] + '**']", queue=False)
+                            control.change(fn=None, inputs=[control], outputs=[caption], js="(v) => ['**' + " + json.dumps(RETRIEVAL_SLIDER_LABELS, ensure_ascii=False) + "[v] + '**']", queue=False)
                 retrieval_controls = [retrieval_control_map[k] for k in RETRIEVAL_DEFAULTS]
                 retrieval_labels = [retrieval_label_map[k] for k in RETRIEVAL_DEFAULTS]
                 gr.Markdown("LAB 與 Culture 共用時間範圍（預設 6 個月）。Others 不會自動新增尚未支援的報告格式。設定為不擷取即略過該類。請先儲存設定，再開始匯入。")
