@@ -827,14 +827,24 @@ def update_case(username: str, case_id: str, mutate_fn):
 
 def ask_model(system_prompt: str, user_input: str) -> str:
     client = get_client()
+    model = os.environ.get("OPENAI_MODEL", "gpt-6.2-sol").strip() or "gpt-6.2-sol"
+    kwargs = {"store": False}
+    if model.startswith(("gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra")):
+        effort = os.environ.get("OPENAI_REASONING_EFFORT", "medium").strip().lower()
+        if effort not in {"low", "medium", "high", "xhigh", "max"}:
+            raise gr.Error("OPENAI_REASONING_EFFORT 設定不正確。")
+        kwargs["reasoning_effort"] = effort
     response = client.chat.completions.create(
-        model=os.environ.get("OPENAI_MODEL", "gpt-4.1-mini"),
+        model=model,
         messages=[
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_input},
         ],
+        **kwargs,
     )
-    return response.choices[0].message.content or ""
+    if not response.choices or response.choices[0].finish_reason != "stop" or not (response.choices[0].message.content or "").strip():
+        raise gr.Error("AI 未回傳完整內容，未儲存本次生成。請確認 API 模型、額度或重試。")
+    return response.choices[0].message.content
 
 
 def split_stage1_output(raw_text: str) -> tuple[str, str]:
@@ -1275,6 +1285,8 @@ def patient_summary_md(case: dict | None) -> str:
     if not case:
         return "### No case selected\n請先從左側病人列表選擇一個 case。"
     status_text = "Active" if case.get("status") == "active" else f"Discharged ({case.get('discharged_at', 'UNKNOWN')})"
+    refresh = case.get("portal_refresh") or {}
+    refresh_note = (f"\n- **最近重新擷取:** {refresh.get('retrieved_at', '')}" + ("（部分擷取，需核對）" if refresh.get("partial") else "")) if refresh.get("retrieved_at") else ""
     return (
         f"### Current Case\n"
         f"- **病歷號 MRN:** {case.get('mrn', '')}\n"
@@ -1284,7 +1296,7 @@ def patient_summary_md(case: dict | None) -> str:
         f"- **性別 Sex:** {case.get('sex', '')}\n"
         f"- **Status:** {status_text}\n"
         f"- **Created:** {case.get('created_at', '')}\n"
-        f"- **Updated:** {case.get('updated_at', '')}"
+        f"- **Updated:** {case.get('updated_at', '')}" + refresh_note
     )
 
 
@@ -2254,10 +2266,23 @@ def apply_his_records(username, case_id, raw_payload, *visible_fields):
         payload = json.loads(raw_payload)
     except (TypeError, ValueError):
         raise gr.Error("匯入資料不是有效 JSON。")
-    if not isinstance(payload, dict) or set(payload) - {"case_id", "mrn", "records", "latest_admission_length"}:
+    if not isinstance(payload, dict) or set(payload) - {"case_id", "mrn", "records", "latest_admission_length", "refresh", "retrieval_settings", "partial", "retrieved_at"}:
         raise gr.Error("匯入資料格式不符。")
     if payload.get("case_id") != case_id or payload.get("mrn") != case.get("mrn") or case.get("status") != "active":
         raise gr.Error("Case ID、MRN 或住院狀態不相符，停止匯入。")
+    refresh = payload.get("refresh", False)
+    if type(refresh) is not bool:
+        raise gr.Error("重新擷取格式不符。")
+    if refresh:
+        settings = validate_retrieval_settings(payload.get("retrieval_settings"))
+        if type(payload.get("partial")) is not bool:
+            raise gr.Error("重新擷取狀態不符。")
+        try:
+            retrieved_at = parse_stored_timestamp(payload["retrieved_at"]).isoformat(timespec="seconds")
+        except (ValueError, TypeError, KeyError, AttributeError):
+            raise gr.Error("重新擷取時間不符。")
+    elif set(payload) & {"retrieval_settings", "partial", "retrieved_at"}:
+        raise gr.Error("病歷匯入格式不符。")
     records = payload.get("records")
     keys = ("history_text", "outpatient_notes", "emergency_notes", "consult_notes", "labs", "treatment_records")
     allowed = set(keys) | {"admission_date"}
@@ -2281,6 +2306,18 @@ def apply_his_records(username, case_id, raw_payload, *visible_fields):
     def mutate(c):
         if c.get("mrn") != payload["mrn"] or c.get("status") != "active":
             raise gr.Error("Case 已變更，停止匯入。")
+        if refresh:
+            # A confirmed new capture is separate from clinician-edited admission inputs.
+            # Keep only the latest approved refresh; never merge partial report text into older data.
+            previous = c.get("portal_refresh") or {}
+            if previous.get("retrieved_at") and parse_stored_timestamp(previous["retrieved_at"]) > parse_stored_timestamp(retrieved_at):
+                raise gr.Error("此預覽比已儲存的重新擷取資料更舊，停止匯入。")
+            c["portal_refresh"] = {"retrieved_at": retrieved_at, "confirmed_at": now_iso(), "records": deepcopy(records),
+                                   "settings": settings, "partial": payload["partial"], "latest_admission_length": n}
+            applied.append("最新重新擷取資料（獨立保存；原 Admission／Weekly／Discharge 不變）")
+            c.setdefault("his_import_log", []).append({"time": now_iso(), "source": "HIS Connector Refresh", "fields": list(records)})
+            c["his_import_log"] = c["his_import_log"][-50:]
+            return
         s1, s2 = c["admission"]["stage1"], c["admission"]["stage2"]
         for k, val in records.items():
             val = val.strip()
@@ -2985,6 +3022,53 @@ RETRIEVAL_OPTIONS = [("不擷取", "OFF"), ("1 週", "1W"), ("2 週", "2W"), ("1
 RETRIEVAL_DEFAULTS = {key: default for key, _, default in RETRIEVAL_FIELDS}
 RETRIEVAL_CODES = {code for _, code in RETRIEVAL_OPTIONS}
 RETRIEVAL_LOCK = threading.RLock()
+RETRIEVAL_SLIDER_CODES = tuple(code for _, code in RETRIEVAL_OPTIONS)
+RETRIEVAL_SLIDER_LABELS = tuple(label for label, _ in RETRIEVAL_OPTIONS)
+RETRIEVAL_GROUPS = (
+    ("門急住", "encounter", ("OPD", "ER", "Admission")),
+    ("手術處置", "treatment", ("Surgery", "Catheterization", "Oncology")),
+    ("檢查 LAB", "exam", ("Lab", "Imaging", "EKG", "Pathology", "Endoscopy", "Others")),
+)
+RETRIEVAL_CSS = """
+/* The DOM transport stays mounted for the authorized Connector; not a user-facing JSON form. */
+#his-bridge-transport:not(.clinical-bridge-visible) {position:absolute !important; width:1px !important; height:1px !important; min-width:0 !important; min-height:0 !important; overflow:hidden !important; clip-path:inset(50%); padding:0 !important; margin:0 !important; border:0 !important;}
+#his-workspace-retrieval-monitor {padding:14px 16px; border:1px solid var(--border-color-primary,#94a3b8); border-radius:10px; background:var(--block-background-fill,transparent);}
+#his-workspace-retrieval-monitor [hidden] {display:none !important;}
+#his-workspace-retrieval-monitor progress {width:100%; height:12px; accent-color:#2e7491; margin:10px 0;}
+#his-workspace-retrieval-monitor p {margin:6px 0;}
+#his-workspace-retrieval-monitor ul {margin:6px 0 10px; padding-left:24px;}
+#his-workspace-retrieval-monitor details {margin:8px 0;}
+#his-workspace-retrieval-monitor summary {cursor:pointer; font-weight:600;}
+#his-workspace-retrieval-monitor button {padding:6px 12px; margin:5px 8px 0 0; border:1px solid var(--border-color-primary,#94a3b8); border-radius:6px; cursor:pointer;}
+#his-workspace-retrieval-monitor button:disabled {opacity:.5;cursor:default;}
+#his-monitor-issues {color:var(--body-text-color,#374151); border-left:3px solid #d97706; padding-left:10px;}
+.retrieval-axis {display:flex; justify-content:space-between; gap:2px; font-size:0.8rem; margin:0 0 4px; color:var(--body-text-color-subdued);}
+.retrieval-axis span {flex:1; text-align:center; white-space:nowrap;}
+.retrieval-slider input[type=range] {direction:rtl; width:100%;}
+.retrieval-slider input[type=number] {display:none !important;}
+.retrieval-slider .slider-number {display:none !important;}
+.retrieval-slider.encounter input[type=range] {accent-color:#d97706;}
+.retrieval-slider.treatment input[type=range] {accent-color:#059669;}
+.retrieval-slider.exam input[type=range] {accent-color:#2563eb;}
+.retrieval-group {font-weight:700; font-size:1.15rem; padding:6px 0;}
+.retrieval-group.encounter {color:#d97706;}
+.retrieval-group.treatment {color:#059669;}
+.retrieval-group.exam {color:#2563eb;}
+"""
+
+
+def slider_code(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value not in range(len(RETRIEVAL_SLIDER_CODES)):
+        raise gr.Error("擷取範圍滑桿數值不正確。")
+    return RETRIEVAL_SLIDER_CODES[int(value)]
+
+
+def slider_outputs(settings):
+    return tuple(RETRIEVAL_SLIDER_CODES.index(settings[k]) for k in RETRIEVAL_DEFAULTS)
+
+
+def slider_labels(settings):
+    return tuple("**" + RETRIEVAL_SLIDER_LABELS[RETRIEVAL_SLIDER_CODES.index(settings[k])] + "**" for k in RETRIEVAL_DEFAULTS)
 
 
 def retrieval_settings_path(username):
@@ -3021,14 +3105,16 @@ def retrieval_marker(settings):
 def retrieval_ui_values(username):
     try:
         settings = load_retrieval_settings(username)
-        return (*(settings[k] for k in RETRIEVAL_DEFAULTS), retrieval_marker(settings if username else None), "已載入個人設定。" if username else "")
+        return (*slider_outputs(settings), *slider_labels(settings), retrieval_marker(settings if username else None), "已載入個人設定。" if username else "")
     except Exception:
         # Never silently broaden retrieval when a stored preference is unreadable.
-        return (*RETRIEVAL_DEFAULTS.values(), retrieval_marker(None), "設定讀取失敗。請儲存新的設定或恢復預設值後再匯入。")
+        return (*slider_outputs(RETRIEVAL_DEFAULTS), *slider_labels(RETRIEVAL_DEFAULTS), retrieval_marker(None), "設定讀取失敗。請儲存新的設定或恢復預設值後再匯入。")
 
 
 def save_retrieval_settings(username, *values):
-    settings = validate_retrieval_settings(dict(zip(RETRIEVAL_DEFAULTS, values)))
+    if len(values) != len(RETRIEVAL_DEFAULTS):
+        raise gr.Error("擷取設定欄位不符。")
+    settings = validate_retrieval_settings(dict(zip(RETRIEVAL_DEFAULTS, (slider_code(v) for v in values))))
     path = retrieval_settings_path(username)
     with RETRIEVAL_LOCK:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -3045,11 +3131,11 @@ def save_retrieval_settings(username, *values):
             os.replace(tmp, path)
         finally:
             tmp.unlink(missing_ok=True)
-    return (*(settings[k] for k in RETRIEVAL_DEFAULTS), retrieval_marker(settings), "已儲存個人擷取設定。下次 Import from Portal 生效。")
+    return (*slider_outputs(settings), *slider_labels(settings), retrieval_marker(settings), "已儲存個人擷取設定。下次匯入／重新擷取生效。")
 
 
 def reset_retrieval_settings(username):
-    values = save_retrieval_settings(username, *RETRIEVAL_DEFAULTS.values())
+    values = save_retrieval_settings(username, *slider_outputs(RETRIEVAL_DEFAULTS))
     return (*values[:-1], "已恢復並儲存預設設定。")
 
 
@@ -3067,7 +3153,10 @@ def logout_with_settings(*args):
     return (*logout_user(*args), *retrieval_ui_values(""))
 
 
-with gr.Blocks(title="Clinical AI Workspace", theme=gr.themes.Soft()) as demo:
+# Gradio 6 moved styling parameters to launch(); preserve compatibility with 5.x.
+_STYLE_OPTIONS = {"theme": gr.themes.Soft(), "css": RETRIEVAL_CSS}
+_STYLE_AT_LAUNCH = int(gr.__version__.split(".")[0]) >= 6
+with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _STYLE_OPTIONS)) as demo:
     browser_session = gr.BrowserState({"username": "", "session_token": ""}, storage_key="clinical_workspace_session_v94", secret=browser_state_secret()) if hasattr(gr, "BrowserState") else gr.State({"username": "", "session_token": ""})
     # These non-stateful components travel with each event, unlike gr.State.
     # guarded() still validates the browser token and workspace authorization;
@@ -3112,7 +3201,7 @@ with gr.Blocks(title="Clinical AI Workspace", theme=gr.themes.Soft()) as demo:
             register_status = gr.Markdown("")
 
     with gr.Column(visible=False, elem_id="clinical-workspace-panel") as app_panel:
-        gr.Markdown("# Clinical AI Workspace v9.7.0", elem_id="clinical-workspace-top")
+        gr.Markdown("# Clinical AI Workspace v9.7.2", elem_id="clinical-workspace-top")
         retrieval_bridge = gr.HTML(retrieval_marker(None))
 
         with gr.Tabs():
@@ -3161,10 +3250,24 @@ with gr.Blocks(title="Clinical AI Workspace", theme=gr.themes.Soft()) as demo:
                             save_workspace_btn = gr.Button("💾 Save Workspace")
                             reload_workspace_btn = gr.Button("🔄 Reload Workspace")
                         case_status_message = gr.Markdown("", elem_id="his-case-status")
-                        import_records_btn = gr.Button("Import Medical Records", elem_id="his-import-records")
+                        import_records_btn = gr.Button("Refresh Medical Records / 重新擷取病歷", elem_id="his-import-records")
+                        gr.HTML("<div id='his-refresh-client-status' role='status'>重新擷取目前 Active Case；確認後獨立儲存，不覆蓋已編輯的病歷。</div>")
                         his_import_status = gr.Markdown("Portal Import Status：等待 Portal Connector。" if HIS_RECORD_IMPORT_ENABLED else "Portal Import Status：病歷匯入未啟用（須院方核准）。", elem_id="his-record-status")
-                        gr.HTML('<span id="his-v05-approval" data-treatment="1" data-enabled="' + ("1" if HIS_RECORD_IMPORT_ENABLED else "0") + '"></span>')
-                        with gr.Accordion("Portal Connector bridge（核對 JSON 後手動匯入）", open=HIS_RECORD_IMPORT_ENABLED):
+                        gr.HTML('<span id="his-v05-approval" data-treatment="1" data-refresh="1" data-enabled="' + ("1" if HIS_RECORD_IMPORT_ENABLED else "0") + '"></span>')
+                        gr.HTML("""<section id="his-workspace-retrieval-monitor" data-version="1">
+                            <strong>Portal 擷取進度 / Retrieval Progress</strong>
+                            <p id="his-monitor-status" role="status" aria-live="polite">等待 Connector 連線或開始擷取。</p>
+                            <progress id="his-monitor-progress" max="1" value="0" aria-label="病歷擷取進度"></progress>
+                            <p id="his-monitor-counts"></p>
+                            <details id="his-monitor-statbox" hidden><summary>擷取統計與篩選明細</summary><ul id="his-monitor-stats"></ul></details>
+                            <details id="his-monitor-issues" hidden><summary id="his-monitor-issue-title">未擷取／錯誤紀錄</summary><ul id="his-monitor-errors"></ul></details>
+                            <p id="his-monitor-import" role="status"></p>
+                            <button type="button" id="his-monitor-preview" disabled>開啟 Connector Preview</button>
+                            <button type="button" id="his-monitor-debug" aria-expanded="false">進階除錯</button>
+                            <p>完整病歷仍須在 Connector Preview 核對確認後匯入；進度與錯誤僅於本機同步。</p>
+                        </section>""")
+                        with gr.Column(elem_id="his-bridge-transport"):
+                            gr.Markdown("**進階除錯：** 此區供 Connector 傳輸及例外排查；只有在 Preview 已完成核對、目標 Case 正確且已確認未送出時，才可手動 Apply。若匯入結果不明，請先核對 Workspace，不要重複送出。")
                             his_receipt = gr.Textbox(label="Last created case receipt", interactive=False, elem_id="his-created-receipt")
                             his_payload = gr.Textbox(label="Import payload (JSON)", lines=3, elem_id="his-import-payload")
                             his_apply_btn = gr.Button("Apply imported records", elem_id="his-apply-records")
@@ -3267,18 +3370,35 @@ with gr.Blocks(title="Clinical AI Workspace", theme=gr.themes.Soft()) as demo:
 
             with gr.Tab("⚙ 設定 Settings"):
                 gr.Markdown("## Portal 病歷擷取設定\n各帳號獨立儲存；設定在下次匯入時生效。已儲存的 Case 不受影響。\n急診照會沿用最新一次急診有照會醫囑時才擷取的規則；急診關閉時一併關閉。\n本版不簡化或摘要病歷內容。")
-                retrieval_controls = []
-                for start in range(0, len(RETRIEVAL_FIELDS), 2):
-                    with gr.Row():
-                        for key, label, default in RETRIEVAL_FIELDS[start:start+2]:
-                            retrieval_controls.append(gr.Dropdown(choices=RETRIEVAL_OPTIONS, value=default, label=label, interactive=True))
+                gr.Markdown("向左拉長擷取範圍，最右側為 OFF（不擷取）。每條滑桿獨立設定，只能選擇既有九個時間級距。")
+                retrieval_control_map, retrieval_label_map = {}, {}
+                field_map = {key: (label, default) for key, label, default in RETRIEVAL_FIELDS}
+                axis = '<div class="retrieval-axis">' + ''.join(f'<span>{code}</span>' for code in reversed(RETRIEVAL_SLIDER_CODES)) + '</div>'
+                for title, color, group in RETRIEVAL_GROUPS:
+                    with gr.Group():
+                        gr.HTML(f'<div class="retrieval-group {color}">{title}</div>')
+                        for key in group:
+                            label, default = field_map[key]
+                            with gr.Row(equal_height=False):
+                                with gr.Column(scale=3, min_width=165):
+                                    gr.Markdown(label)
+                                with gr.Column(scale=7, min_width=280):
+                                    control = gr.Slider(0, 8, value=RETRIEVAL_SLIDER_CODES.index(default), step=1, label=label, show_label=False, interactive=True, elem_id="retrieval-slider-"+key, elem_classes=["retrieval-slider", color])
+                                    gr.HTML(axis)
+                                with gr.Column(scale=1, min_width=75):
+                                    caption = gr.Markdown("**" + RETRIEVAL_SLIDER_LABELS[RETRIEVAL_SLIDER_CODES.index(default)] + "**")
+                            retrieval_control_map[key] = control
+                            retrieval_label_map[key] = caption
+                            control.input(fn=None, inputs=[control], outputs=[caption], js="(v) => ['**' + " + json.dumps(RETRIEVAL_SLIDER_LABELS, ensure_ascii=False) + "[v] + '**']", queue=False)
+                retrieval_controls = [retrieval_control_map[k] for k in RETRIEVAL_DEFAULTS]
+                retrieval_labels = [retrieval_label_map[k] for k in RETRIEVAL_DEFAULTS]
                 gr.Markdown("LAB 與 Culture 共用時間範圍（預設 6 個月）。Others 不會自動新增尚未支援的報告格式。設定為不擷取即略過該類。請先儲存設定，再開始匯入。")
                 with gr.Row():
                     retrieval_save = gr.Button("Save Settings / 儲存設定", variant="primary")
                     retrieval_reset = gr.Button("Reset to Default / 恢復預設並儲存")
                 retrieval_status = gr.Markdown("")
 
-    retrieval_outputs = [*retrieval_controls, retrieval_bridge, retrieval_status]
+    retrieval_outputs = [*retrieval_controls, *retrieval_labels, retrieval_bridge, retrieval_status]
     retrieval_save.click(guarded(save_retrieval_settings), inputs=[browser_session, user_state, *retrieval_controls], outputs=[*retrieval_outputs, session_status], concurrency_limit=1)
     retrieval_reset.click(guarded(reset_retrieval_settings), inputs=[browser_session, user_state], outputs=[*retrieval_outputs, session_status], concurrency_limit=1)
 
@@ -3390,7 +3510,7 @@ with gr.Blocks(title="Clinical AI Workspace", theme=gr.themes.Soft()) as demo:
     )
     create_event.success(fn=None, inputs=None, outputs=None, js="""() => { window.dispatchEvent(new CustomEvent('clinical-his-case-created')); }""", queue=False)
     import_his_btn.click(fn=None, inputs=None, outputs=None, js="""() => { const el = document.getElementById('his-connector-client-status'); if(el) el.textContent = '已發出查詢要求，需安裝相容 Connector。'; window.dispatchEvent(new CustomEvent('clinical-his-import-patient')); }""", queue=False)
-    import_records_btn.click(fn=None, inputs=None, outputs=None, js="""() => { window.dispatchEvent(new CustomEvent('clinical-his-import-records')); }""", queue=False)
+    import_records_btn.click(fn=None, inputs=None, outputs=None, js="""() => { const el=document.getElementById('his-refresh-client-status'); if(el) el.textContent='未收到 Connector 操作；請確認已更新至 V0.8.2 並重新整理頁面。'; window.dispatchEvent(new CustomEvent('clinical-his-import-records')); }""", queue=False)
 
     his_apply_btn.click(
         guarded(apply_his_records, workspace=True),
@@ -3547,10 +3667,12 @@ if __name__ == "__main__":
     port = int(os.environ.get("PORT", 7860))
 
     print("DEBUG OPENAI exists:", bool(os.environ.get("OPENAI_API_KEY")))
+    print("OPENAI_MODEL:", os.environ.get("OPENAI_MODEL", "gpt-6.2-sol").strip() or "gpt-6.2-sol")
     print("DEBUG APP_DATA_DIR:", APP_DATA_DIR)
     print("DEBUG USERS_DB_PATH:", USERS_DB_PATH)
 
     demo.launch(
         server_name="0.0.0.0",
         server_port=port,
+        **(_STYLE_OPTIONS if _STYLE_AT_LAUNCH else {}),
     )
