@@ -2964,6 +2964,109 @@ def logout_user(username: str, browser_payload: dict | None = None):
     )
 
 
+# =========================================================
+# V9.7.0: Account-owned Portal retrieval preferences
+# =========================================================
+RETRIEVAL_FIELDS = (
+    ("Admission", "住院 Admission", "6M"),
+    ("OPD", "門診 OPD", "1Y"),
+    ("ER", "急診 ER", "1Y"),
+    ("Surgery", "手術 Surgery", "1Y"),
+    ("Catheterization", "導管 Catheterization", "1Y"),
+    ("Oncology", "化放療 Chemotherapy / Radiotherapy", "1Y"),
+    ("Lab", "LAB / Culture（含藥敏）", "6M"),
+    ("Imaging", "影像 Imaging（含超音波、心超）", "6M"),
+    ("EKG", "心電圖 EKG", "6M"),
+    ("Pathology", "病理 Pathology", "1Y"),
+    ("Endoscopy", "內視鏡 Endoscopy", "6M"),
+    ("Others", "其他 Others（已支援報告）", "6M"),
+)
+RETRIEVAL_OPTIONS = [("不擷取", "OFF"), ("1 週", "1W"), ("2 週", "2W"), ("1 個月", "1M"), ("3 個月", "3M"), ("6 個月", "6M"), ("1 年", "1Y"), ("2 年", "2Y"), ("4 年", "4Y")]
+RETRIEVAL_DEFAULTS = {key: default for key, _, default in RETRIEVAL_FIELDS}
+RETRIEVAL_CODES = {code for _, code in RETRIEVAL_OPTIONS}
+RETRIEVAL_LOCK = threading.RLock()
+
+
+def retrieval_settings_path(username):
+    return USER_DATA_DIR / sanitize_username(username) / "settings.json"
+
+
+def validate_retrieval_settings(value):
+    if not isinstance(value, dict) or set(value) != set(RETRIEVAL_DEFAULTS) or any(not isinstance(v, str) or v not in RETRIEVAL_CODES for v in value.values()):
+        raise gr.Error("擷取設定格式不正確，請重新載入或恢復預設值。")
+    return dict(value)
+
+
+def load_retrieval_settings(username):
+    if not username:
+        return dict(RETRIEVAL_DEFAULTS)
+    path = retrieval_settings_path(username)
+    with RETRIEVAL_LOCK:
+        if not path.exists():
+            return dict(RETRIEVAL_DEFAULTS)
+        obj = json.loads(path.read_text(encoding="utf-8"))
+        return validate_retrieval_settings(obj["retrieval"])
+
+
+def retrieval_marker(settings):
+    # Only non-sensitive enumerated values are exposed to the registered connector.
+    if settings is None:
+        return "<span id='his-retrieval-config' data-state='unavailable'></span>"
+    safe = validate_retrieval_settings(settings)
+    import html
+    encoded = html.escape(json.dumps(safe, separators=(",", ":")), quote=True)
+    return f'<span id="his-retrieval-config" data-state="ready" data-version="1" data-settings="{encoded}"></span>'
+
+
+def retrieval_ui_values(username):
+    try:
+        settings = load_retrieval_settings(username)
+        return (*(settings[k] for k in RETRIEVAL_DEFAULTS), retrieval_marker(settings if username else None), "已載入個人設定。" if username else "")
+    except Exception:
+        # Never silently broaden retrieval when a stored preference is unreadable.
+        return (*RETRIEVAL_DEFAULTS.values(), retrieval_marker(None), "設定讀取失敗。請儲存新的設定或恢復預設值後再匯入。")
+
+
+def save_retrieval_settings(username, *values):
+    settings = validate_retrieval_settings(dict(zip(RETRIEVAL_DEFAULTS, values)))
+    path = retrieval_settings_path(username)
+    with RETRIEVAL_LOCK:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            previous = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        except (ValueError, UnicodeError):
+            previous = {}
+        if not isinstance(previous, dict):
+            previous = {}
+        previous["retrieval"] = settings
+        tmp = path.with_name("settings." + uuid.uuid4().hex + ".tmp")
+        try:
+            tmp.write_text(json.dumps(previous, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
+    return (*(settings[k] for k in RETRIEVAL_DEFAULTS), retrieval_marker(settings), "已儲存個人擷取設定。下次 Import from Portal 生效。")
+
+
+def reset_retrieval_settings(username):
+    values = save_retrieval_settings(username, *RETRIEVAL_DEFAULTS.values())
+    return (*values[:-1], "已恢復並儲存預設設定。")
+
+
+def login_with_settings(*args):
+    result = login_user(*args)
+    return (*result, *retrieval_ui_values(result[1]))
+
+
+def restore_with_settings(*args):
+    result = restore_browser_session(*args)
+    return (*result, *retrieval_ui_values(result[1]))
+
+
+def logout_with_settings(*args):
+    return (*logout_user(*args), *retrieval_ui_values(""))
+
+
 with gr.Blocks(title="Clinical AI Workspace", theme=gr.themes.Soft()) as demo:
     browser_session = gr.BrowserState({"username": "", "session_token": ""}, storage_key="clinical_workspace_session_v94", secret=browser_state_secret()) if hasattr(gr, "BrowserState") else gr.State({"username": "", "session_token": ""})
     # These non-stateful components travel with each event, unlike gr.State.
@@ -3009,155 +3112,175 @@ with gr.Blocks(title="Clinical AI Workspace", theme=gr.themes.Soft()) as demo:
             register_status = gr.Markdown("")
 
     with gr.Column(visible=False, elem_id="clinical-workspace-panel") as app_panel:
-        gr.Markdown("# Clinical AI Workspace v9.6.6", elem_id="clinical-workspace-top")
+        gr.Markdown("# Clinical AI Workspace v9.7.0", elem_id="clinical-workspace-top")
+        retrieval_bridge = gr.HTML(retrieval_marker(None))
 
-        with gr.Row(equal_height=False):
-            with gr.Column(scale=1, min_width=340):
-                status_filter = gr.Radio(
-                    choices=["Active", "Discharged", "All"],
-                    value="Active",
-                    label="Case Filter",
-                )
-                case_search = gr.Textbox(label="Search Case", placeholder="輸入病歷號 / 姓名 / 年齡 / 性別")
-                refresh_sidebar_btn = gr.Button("Refresh List")
-                case_selector = gr.Radio(
-                    choices=[],
-                    value=None,
-                    label="病人列表（病歷號｜姓名｜年齡｜性別）",
-                    interactive=True,
-                )
-                load_case_btn = gr.Button("Load Selected Case", variant="primary")
-                logout_btn = gr.Button("Logout")
-                with gr.Accordion("更改密碼 / Change Password", open=False):
-                    old_password_box = gr.Textbox(label="目前密碼", type="password")
-                    new_password_box = gr.Textbox(label="新密碼", type="password")
-                    confirm_new_password_box = gr.Textbox(label="確認新密碼", type="password")
-                    change_password_btn = gr.Button("Update Password")
-                    change_password_status = gr.Markdown("")
-                case_list_preview = gr.Markdown("### Cases\n\n_請先登入._")
+        with gr.Tabs():
+            with gr.Tab("Workspace 工作區"):
+                with gr.Row(equal_height=False):
+                    with gr.Column(scale=1, min_width=340):
+                        status_filter = gr.Radio(
+                            choices=["Active", "Discharged", "All"],
+                            value="Active",
+                            label="Case Filter",
+                        )
+                        case_search = gr.Textbox(label="Search Case", placeholder="輸入病歷號 / 姓名 / 年齡 / 性別")
+                        refresh_sidebar_btn = gr.Button("Refresh List")
+                        case_selector = gr.Radio(
+                            choices=[],
+                            value=None,
+                            label="病人列表（病歷號｜姓名｜年齡｜性別）",
+                            interactive=True,
+                        )
+                        load_case_btn = gr.Button("Load Selected Case", variant="primary")
+                        logout_btn = gr.Button("Logout")
+                        with gr.Accordion("更改密碼 / Change Password", open=False):
+                            old_password_box = gr.Textbox(label="目前密碼", type="password")
+                            new_password_box = gr.Textbox(label="新密碼", type="password")
+                            confirm_new_password_box = gr.Textbox(label="確認新密碼", type="password")
+                            change_password_btn = gr.Button("Update Password")
+                            change_password_status = gr.Markdown("")
+                        case_list_preview = gr.Markdown("### Cases\n\n_請先登入._")
 
-                gr.Markdown("### 新增病人 / Create Case")
-                new_mrn = gr.Textbox(label="病歷號 MRN", elem_id="his-create-mrn")
-                import_his_btn = gr.Button("Import from Portal", elem_id="his-import-patient")
-                new_name = gr.Textbox(label="姓名 Name", elem_id="his-create-name")
-                new_age = gr.Textbox(label="年齡 Age", elem_id="his-create-age")
-                new_sex = gr.Radio(choices=["M", "F"], value=None, label="性別 Sex", elem_id="his-create-sex")
-                create_case_btn = gr.Button("Create Case", elem_id="his-create-case", variant="primary")
-                gr.HTML("<div id='his-connector-client-status' role='status'>Portal Connector：等待操作</div>")
+                        gr.Markdown("### 新增病人 / Create Case")
+                        new_mrn = gr.Textbox(label="病歷號 MRN", elem_id="his-create-mrn")
+                        import_his_btn = gr.Button("Import from Portal", elem_id="his-import-patient")
+                        new_name = gr.Textbox(label="姓名 Name", elem_id="his-create-name")
+                        new_age = gr.Textbox(label="年齡 Age", elem_id="his-create-age")
+                        new_sex = gr.Radio(choices=["M", "F"], value=None, label="性別 Sex", elem_id="his-create-sex")
+                        create_case_btn = gr.Button("Create Case", elem_id="his-create-case", variant="primary")
+                        gr.HTML("<div id='his-connector-client-status' role='status'>Portal Connector：等待操作</div>")
 
-            with gr.Column(scale=3, min_width=900):
-                case_summary = gr.Markdown("### No case selected\n請先從左側病人列表選擇一個 case。", elem_id="his-current-case")
+                    with gr.Column(scale=3, min_width=900):
+                        case_summary = gr.Markdown("### No case selected\n請先從左側病人列表選擇一個 case。", elem_id="his-current-case")
+                        with gr.Row():
+                            discharge_case_btn = gr.Button("Move to Discharged Archive")
+                            restore_case_btn = gr.Button("Restore to Active")
+                            delete_case_btn = gr.Button("Delete Case", variant="stop")
+                        with gr.Row():
+                            save_workspace_btn = gr.Button("💾 Save Workspace")
+                            reload_workspace_btn = gr.Button("🔄 Reload Workspace")
+                        case_status_message = gr.Markdown("", elem_id="his-case-status")
+                        import_records_btn = gr.Button("Import Medical Records", elem_id="his-import-records")
+                        his_import_status = gr.Markdown("Portal Import Status：等待 Portal Connector。" if HIS_RECORD_IMPORT_ENABLED else "Portal Import Status：病歷匯入未啟用（須院方核准）。", elem_id="his-record-status")
+                        gr.HTML('<span id="his-v05-approval" data-treatment="1" data-enabled="' + ("1" if HIS_RECORD_IMPORT_ENABLED else "0") + '"></span>')
+                        with gr.Accordion("Portal Connector bridge（核對 JSON 後手動匯入）", open=HIS_RECORD_IMPORT_ENABLED):
+                            his_receipt = gr.Textbox(label="Last created case receipt", interactive=False, elem_id="his-created-receipt")
+                            his_payload = gr.Textbox(label="Import payload (JSON)", lines=3, elem_id="his-import-payload")
+                            his_apply_btn = gr.Button("Apply imported records", elem_id="his-apply-records")
+
+                        with gr.Tabs():
+                            with gr.Tab("Admission Copilot"):
+                                gr.Markdown("## Stage 1: Interview Guide")
+                                with gr.Row():
+                                    chief1 = gr.Textbox(label="Chief Complaint", elem_id="his-stage1-chief")
+                                    purpose1 = gr.Textbox(label="Admission Purpose", elem_id="his-stage1-purpose")
+                                history1 = gr.Textbox(label="Known History / Previous Admission Records（上次住院/過去資料，中英皆可）", lines=10, elem_id="his-stage1-history")
+                                outpatient1 = gr.Textbox(label="Outpatient Notes / OPD Record（門診紀錄：請含日期與門診醫師）", lines=6, elem_id="his-stage1-opd")
+                                emergency1 = gr.Textbox(label="Emergency Notes / ER Record（急診紀錄）", lines=6, elem_id="his-stage1-er")
+                                consult1 = gr.Textbox(label="Consultation Notes / Consult Record（照會紀錄：請含時間與科別）", lines=6, elem_id="his-stage1-consult")
+                                labs1 = gr.Textbox(label="Labs / Imaging (brief)", lines=5, elem_id="his-stage1-labs")
+                                treatment1 = gr.Textbox(label="Surgical / Treatment Records（手術／導管／化療／放療）", lines=6, elem_id="his-stage1-treatment")
+
+                                with gr.Row():
+                                    btn1 = gr.Button("Generate Interview Guide")
+                                    btn1_clear = gr.Button("Clear")
+
+                                with gr.Row():
+                                    timeline1 = gr.Textbox(label="Current History Timeline", lines=18, elem_id="his-stage1-timeline")
+                                    output1 = gr.Textbox(label="Admission Checklist", lines=18)
+
+                                gr.Markdown("## Stage 2: Final Admission Note")
+                                with gr.Row():
+                                    chief2 = gr.Textbox(label="Chief Complaint", elem_id="his-stage2-chief")
+                                    purpose2 = gr.Textbox(label="Admission Purpose", elem_id="his-stage2-purpose")
+                                history2 = gr.Textbox(label="Known History / Previous Admission Records（上次住院/過去資料）", lines=10, elem_id="his-stage2-history")
+                                outpatient2 = gr.Textbox(label="Outpatient Notes / OPD Record（門診紀錄：請含日期與門診醫師）", lines=6, elem_id="his-stage2-opd")
+                                emergency2 = gr.Textbox(label="Emergency Notes / ER Record（急診紀錄）", lines=6, elem_id="his-stage2-er")
+                                consult2 = gr.Textbox(label="Consultation Notes / Consult Record（照會紀錄：請含時間與科別）", lines=6, elem_id="his-stage2-consult")
+                                timeline2 = gr.Textbox(label="Current History Timeline", lines=6, elem_id="his-stage2-timeline")
+                                labs2 = gr.Textbox(label="Labs / Imaging", lines=5, elem_id="his-stage2-labs")
+                                treatment2 = gr.Textbox(label="Surgical / Treatment Records（手術／導管／化療／放療）", lines=6, elem_id="his-stage2-treatment")
+                                gr.Markdown("按 Copy Stage 1 Inputs to Stage 2 後帶入的追問及 PE 項目：請於每行 Answer: 後補上已確認的結果，或直接改寫成確認後的病史／PE。空白 Answer 不會作為病歷事實。")
+                                add_hist = gr.Textbox(label="Additional History Obtained", lines=5, elem_id="his-stage2-additional")
+                                pe2 = gr.Textbox(label="Physical Examination Findings（本次入院 PE）", lines=5, elem_id="his-stage2-pe")
+                                extra2 = gr.Textbox(label="額外病史", lines=5, elem_id="his-stage2-extra")
+                                admission_date2 = gr.Textbox(label="Admission Date（入院日期，建議 YYYY/MM/DD）", lines=2, elem_id="his-stage2-admission-date")
+                                diagnosis2 = gr.Textbox(label="Diagnosis [Active][Underlying]", lines=5, elem_id="his-stage2-diagnosis")
+                                gr.Markdown("自動帶入的上次出院診斷僅供編修；請確認本次 Active／Underlying 分組。")
+
+                                with gr.Row():
+                                    btn_copy_to_stage2 = gr.Button("Copy Stage 1 Inputs to Stage 2")
+                                    btn2 = gr.Button("Generate Final Admission Note")
+                                    btn2_clear = gr.Button("Clear")
+
+                                output2 = gr.Textbox(label="Final Admission Note", lines=30)
+
+                            with gr.Tab("交班摘要"):
+                                handoff_problem = gr.Textbox(label="Problem", lines=6)
+                                handoff_assessment = gr.Textbox(label="Assessment", lines=6)
+                                handoff_plan = gr.Textbox(label="Plan", lines=6)
+
+                                with gr.Row():
+                                    handoff_btn = gr.Button("Generate Handoff Summary")
+                                    handoff_clear = gr.Button("Clear")
+
+                                handoff_out = gr.Textbox(label="交班摘要 Handoff Summary", lines=24)
+
+                            with gr.Tab("Weekly Summary"):
+                                weekly_week_range = gr.Textbox(label="本週時間範圍 / Week Date Range（建議填寫，例如 2026/04/08-2026/04/14）", lines=2)
+                                weekly_assessment = gr.Textbox(label="Assessment（本週病情評估 / clinical course / treatment response）", lines=8)
+                                weekly_lab = gr.Textbox(label="Lab（本週重要 lab / 趨勢）", lines=8)
+                                weekly_exam = gr.Textbox(label="檢查結果（影像 / pathology / procedure / consult result）", lines=8)
+                                weekly_prev = gr.Textbox(label="Previous weekly summary（保留；會被整合並適當精簡）", lines=10)
+
+                                with gr.Row():
+                                    weekly_btn = gr.Button("Generate Weekly Summary")
+                                    weekly_clear = gr.Button("Clear")
+
+                                weekly_out = gr.Textbox(label="Cumulative Weekly Summary", lines=25)
+
+                            with gr.Tab("Discharge Note"):
+                                discharge_weekly = gr.Textbox(label="All weekly summaries (optional)", lines=15)
+                                discharge_events = gr.Textbox(label="Final week events & timeline", lines=10)
+                                discharge_date_box = gr.Textbox(label="Discharge Date（YYYY/MM/DD）", lines=1)
+
+                                with gr.Row():
+                                    discharge_copy = gr.Button("Copy Weekly Output Here")
+                                    discharge_btn = gr.Button("Generate Course and Treatment")
+                                    discharge_clear = gr.Button("Clear")
+
+                                discharge_out = gr.Textbox(label="Course and Treatment", lines=20)
+
+                            with gr.Tab("OR Briefing"):
+                                or_history = gr.Textbox(label="Brief History（病史）", lines=6)
+                                or_meds = gr.Textbox(label="Current Medications（用藥）", lines=5)
+                                or_surgery = gr.Textbox(label="Planned Surgery（手術名稱）", lines=3)
+                                or_extra = gr.Textbox(label="Additional Info（labs / image 可選）", lines=5)
+
+                                with gr.Row():
+                                    or_copy_history = gr.Button("Copy Admission History Here")
+                                    or_btn = gr.Button("Generate OR Briefing")
+                                    or_clear = gr.Button("Clear")
+
+                                or_out = gr.Textbox(label="OR Briefing", lines=30)
+
+            with gr.Tab("⚙ 設定 Settings"):
+                gr.Markdown("## Portal 病歷擷取設定\n各帳號獨立儲存；設定在下次匯入時生效。已儲存的 Case 不受影響。\n急診照會沿用最新一次急診有照會醫囑時才擷取的規則；急診關閉時一併關閉。\n本版不簡化或摘要病歷內容。")
+                retrieval_controls = []
+                for start in range(0, len(RETRIEVAL_FIELDS), 2):
+                    with gr.Row():
+                        for key, label, default in RETRIEVAL_FIELDS[start:start+2]:
+                            retrieval_controls.append(gr.Dropdown(choices=RETRIEVAL_OPTIONS, value=default, label=label, interactive=True))
+                gr.Markdown("LAB 與 Culture 共用時間範圍（預設 6 個月）。Others 不會自動新增尚未支援的報告格式。設定為不擷取即略過該類。請先儲存設定，再開始匯入。")
                 with gr.Row():
-                    discharge_case_btn = gr.Button("Move to Discharged Archive")
-                    restore_case_btn = gr.Button("Restore to Active")
-                    delete_case_btn = gr.Button("Delete Case", variant="stop")
-                with gr.Row():
-                    save_workspace_btn = gr.Button("💾 Save Workspace")
-                    reload_workspace_btn = gr.Button("🔄 Reload Workspace")
-                case_status_message = gr.Markdown("", elem_id="his-case-status")
-                import_records_btn = gr.Button("Import Medical Records", elem_id="his-import-records")
-                his_import_status = gr.Markdown("Portal Import Status：等待 Portal Connector。" if HIS_RECORD_IMPORT_ENABLED else "Portal Import Status：病歷匯入未啟用（須院方核准）。", elem_id="his-record-status")
-                gr.HTML('<span id="his-v05-approval" data-treatment="1" data-enabled="' + ("1" if HIS_RECORD_IMPORT_ENABLED else "0") + '"></span>')
-                with gr.Accordion("Portal Connector bridge（核對 JSON 後手動匯入）", open=HIS_RECORD_IMPORT_ENABLED):
-                    his_receipt = gr.Textbox(label="Last created case receipt", interactive=False, elem_id="his-created-receipt")
-                    his_payload = gr.Textbox(label="Import payload (JSON)", lines=3, elem_id="his-import-payload")
-                    his_apply_btn = gr.Button("Apply imported records", elem_id="his-apply-records")
+                    retrieval_save = gr.Button("Save Settings / 儲存設定", variant="primary")
+                    retrieval_reset = gr.Button("Reset to Default / 恢復預設並儲存")
+                retrieval_status = gr.Markdown("")
 
-                with gr.Tabs():
-                    with gr.Tab("Admission Copilot"):
-                        gr.Markdown("## Stage 1: Interview Guide")
-                        with gr.Row():
-                            chief1 = gr.Textbox(label="Chief Complaint", elem_id="his-stage1-chief")
-                            purpose1 = gr.Textbox(label="Admission Purpose", elem_id="his-stage1-purpose")
-                        history1 = gr.Textbox(label="Known History / Previous Admission Records（上次住院/過去資料，中英皆可）", lines=10, elem_id="his-stage1-history")
-                        outpatient1 = gr.Textbox(label="Outpatient Notes / OPD Record（門診紀錄：請含日期與門診醫師）", lines=6, elem_id="his-stage1-opd")
-                        emergency1 = gr.Textbox(label="Emergency Notes / ER Record（急診紀錄）", lines=6, elem_id="his-stage1-er")
-                        consult1 = gr.Textbox(label="Consultation Notes / Consult Record（照會紀錄：請含時間與科別）", lines=6, elem_id="his-stage1-consult")
-                        labs1 = gr.Textbox(label="Labs / Imaging (brief)", lines=5, elem_id="his-stage1-labs")
-                        treatment1 = gr.Textbox(label="Surgical / Treatment Records（手術／導管／化療／放療）", lines=6, elem_id="his-stage1-treatment")
-
-                        with gr.Row():
-                            btn1 = gr.Button("Generate Interview Guide")
-                            btn1_clear = gr.Button("Clear")
-
-                        with gr.Row():
-                            timeline1 = gr.Textbox(label="Current History Timeline", lines=18, elem_id="his-stage1-timeline")
-                            output1 = gr.Textbox(label="Admission Checklist", lines=18)
-
-                        gr.Markdown("## Stage 2: Final Admission Note")
-                        with gr.Row():
-                            chief2 = gr.Textbox(label="Chief Complaint", elem_id="his-stage2-chief")
-                            purpose2 = gr.Textbox(label="Admission Purpose", elem_id="his-stage2-purpose")
-                        history2 = gr.Textbox(label="Known History / Previous Admission Records（上次住院/過去資料）", lines=10, elem_id="his-stage2-history")
-                        outpatient2 = gr.Textbox(label="Outpatient Notes / OPD Record（門診紀錄：請含日期與門診醫師）", lines=6, elem_id="his-stage2-opd")
-                        emergency2 = gr.Textbox(label="Emergency Notes / ER Record（急診紀錄）", lines=6, elem_id="his-stage2-er")
-                        consult2 = gr.Textbox(label="Consultation Notes / Consult Record（照會紀錄：請含時間與科別）", lines=6, elem_id="his-stage2-consult")
-                        timeline2 = gr.Textbox(label="Current History Timeline", lines=6, elem_id="his-stage2-timeline")
-                        labs2 = gr.Textbox(label="Labs / Imaging", lines=5, elem_id="his-stage2-labs")
-                        treatment2 = gr.Textbox(label="Surgical / Treatment Records（手術／導管／化療／放療）", lines=6, elem_id="his-stage2-treatment")
-                        gr.Markdown("按 Copy Stage 1 Inputs to Stage 2 後帶入的追問及 PE 項目：請於每行 Answer: 後補上已確認的結果，或直接改寫成確認後的病史／PE。空白 Answer 不會作為病歷事實。")
-                        add_hist = gr.Textbox(label="Additional History Obtained", lines=5, elem_id="his-stage2-additional")
-                        pe2 = gr.Textbox(label="Physical Examination Findings（本次入院 PE）", lines=5, elem_id="his-stage2-pe")
-                        extra2 = gr.Textbox(label="額外病史", lines=5, elem_id="his-stage2-extra")
-                        admission_date2 = gr.Textbox(label="Admission Date（入院日期，建議 YYYY/MM/DD）", lines=2, elem_id="his-stage2-admission-date")
-                        diagnosis2 = gr.Textbox(label="Diagnosis [Active][Underlying]", lines=5, elem_id="his-stage2-diagnosis")
-                        gr.Markdown("自動帶入的上次出院診斷僅供編修；請確認本次 Active／Underlying 分組。")
-
-                        with gr.Row():
-                            btn_copy_to_stage2 = gr.Button("Copy Stage 1 Inputs to Stage 2")
-                            btn2 = gr.Button("Generate Final Admission Note")
-                            btn2_clear = gr.Button("Clear")
-
-                        output2 = gr.Textbox(label="Final Admission Note", lines=30)
-
-                    with gr.Tab("交班摘要"):
-                        handoff_problem = gr.Textbox(label="Problem", lines=6)
-                        handoff_assessment = gr.Textbox(label="Assessment", lines=6)
-                        handoff_plan = gr.Textbox(label="Plan", lines=6)
-
-                        with gr.Row():
-                            handoff_btn = gr.Button("Generate Handoff Summary")
-                            handoff_clear = gr.Button("Clear")
-
-                        handoff_out = gr.Textbox(label="交班摘要 Handoff Summary", lines=24)
-
-                    with gr.Tab("Weekly Summary"):
-                        weekly_week_range = gr.Textbox(label="本週時間範圍 / Week Date Range（建議填寫，例如 2026/04/08-2026/04/14）", lines=2)
-                        weekly_assessment = gr.Textbox(label="Assessment（本週病情評估 / clinical course / treatment response）", lines=8)
-                        weekly_lab = gr.Textbox(label="Lab（本週重要 lab / 趨勢）", lines=8)
-                        weekly_exam = gr.Textbox(label="檢查結果（影像 / pathology / procedure / consult result）", lines=8)
-                        weekly_prev = gr.Textbox(label="Previous weekly summary（保留；會被整合並適當精簡）", lines=10)
-
-                        with gr.Row():
-                            weekly_btn = gr.Button("Generate Weekly Summary")
-                            weekly_clear = gr.Button("Clear")
-
-                        weekly_out = gr.Textbox(label="Cumulative Weekly Summary", lines=25)
-
-                    with gr.Tab("Discharge Note"):
-                        discharge_weekly = gr.Textbox(label="All weekly summaries (optional)", lines=15)
-                        discharge_events = gr.Textbox(label="Final week events & timeline", lines=10)
-                        discharge_date_box = gr.Textbox(label="Discharge Date（YYYY/MM/DD）", lines=1)
-
-                        with gr.Row():
-                            discharge_copy = gr.Button("Copy Weekly Output Here")
-                            discharge_btn = gr.Button("Generate Course and Treatment")
-                            discharge_clear = gr.Button("Clear")
-
-                        discharge_out = gr.Textbox(label="Course and Treatment", lines=20)
-
-                    with gr.Tab("OR Briefing"):
-                        or_history = gr.Textbox(label="Brief History（病史）", lines=6)
-                        or_meds = gr.Textbox(label="Current Medications（用藥）", lines=5)
-                        or_surgery = gr.Textbox(label="Planned Surgery（手術名稱）", lines=3)
-                        or_extra = gr.Textbox(label="Additional Info（labs / image 可選）", lines=5)
-
-                        with gr.Row():
-                            or_copy_history = gr.Button("Copy Admission History Here")
-                            or_btn = gr.Button("Generate OR Briefing")
-                            or_clear = gr.Button("Clear")
-
-                        or_out = gr.Textbox(label="OR Briefing", lines=30)
+    retrieval_outputs = [*retrieval_controls, retrieval_bridge, retrieval_status]
+    retrieval_save.click(guarded(save_retrieval_settings), inputs=[browser_session, user_state, *retrieval_controls], outputs=[*retrieval_outputs, session_status], concurrency_limit=1)
+    retrieval_reset.click(guarded(reset_retrieval_settings), inputs=[browser_session, user_state], outputs=[*retrieval_outputs, session_status], concurrency_limit=1)
 
     # auth
     register_btn.click(
@@ -3167,16 +3290,16 @@ with gr.Blocks(title="Clinical AI Workspace", theme=gr.themes.Soft()) as demo:
     )
     gr.on(
         triggers=[login_btn.click, login_username.submit, login_password.submit],
-        fn=login_user,
+        fn=login_with_settings,
         trigger_mode="once",
         concurrency_limit=1,
         inputs=[login_username, login_password, browser_session],
-        outputs=[browser_session, user_state, workspace_user_state, current_user_banner, login_panel, app_panel, case_selector, case_list_preview, selected_case_id, login_status, login_username, login_password, admin_panel, admin_user_selector, admin_user_summary, admin_user_json, admin_cases_json, admin_status, session_timer, renew_btn, session_status],
+        outputs=[browser_session, user_state, workspace_user_state, current_user_banner, login_panel, app_panel, case_selector, case_list_preview, selected_case_id, login_status, login_username, login_password, admin_panel, admin_user_selector, admin_user_summary, admin_user_json, admin_cases_json, admin_status, session_timer, renew_btn, session_status, *retrieval_outputs],
     )
     demo.load(
-        restore_browser_session,
+        restore_with_settings,
         inputs=[browser_session],
-        outputs=[browser_session, user_state, workspace_user_state, current_user_banner, login_panel, app_panel, case_selector, case_list_preview, selected_case_id, login_status, login_username, login_password, admin_panel, admin_user_selector, admin_user_summary, admin_user_json, admin_cases_json, admin_status, session_timer, renew_btn, session_status],
+        outputs=[browser_session, user_state, workspace_user_state, current_user_banner, login_panel, app_panel, case_selector, case_list_preview, selected_case_id, login_status, login_username, login_password, admin_panel, admin_user_selector, admin_user_summary, admin_user_json, admin_cases_json, admin_status, session_timer, renew_btn, session_status, *retrieval_outputs],
         queue=False,
     )
     demo.load(fn=None, inputs=None, outputs=None, js=SESSION_COUNTDOWN_JS, queue=False)
@@ -3184,7 +3307,7 @@ with gr.Blocks(title="Clinical AI Workspace", theme=gr.themes.Soft()) as demo:
     session_timer.tick(check_session_timer, inputs=[browser_session, user_state, session_status], outputs=[session_status, session_timer], queue=False, show_progress="hidden")
     renew_btn.click(renew_login, inputs=[browser_session, user_state], outputs=[session_status], queue=False)
     logout_btn.click(
-        logout_user,
+        logout_with_settings,
         inputs=[user_state, browser_session],
         outputs=[
             browser_session, user_state, workspace_user_state, current_user_banner, login_panel, app_panel, case_selector, case_list_preview,
@@ -3195,11 +3318,11 @@ with gr.Blocks(title="Clinical AI Workspace", theme=gr.themes.Soft()) as demo:
             discharge_weekly, discharge_events, discharge_date_box, discharge_out,
             or_history, or_meds, or_surgery, or_extra, or_out,
             handoff_problem, handoff_assessment, handoff_plan, handoff_out,
-            admin_panel, admin_user_selector, admin_user_summary, admin_user_json, admin_cases_json, admin_status, session_timer, renew_btn, session_status, his_receipt, his_payload, his_import_status,
+            admin_panel, admin_user_selector, admin_user_summary, admin_user_json, admin_cases_json, admin_status, session_timer, renew_btn, session_status, his_receipt, his_payload, his_import_status, *retrieval_outputs,
         ],
     )
     admin_logout_btn.click(
-        logout_user,
+        logout_with_settings,
         inputs=[user_state, browser_session],
         outputs=[
             browser_session, user_state, workspace_user_state, current_user_banner, login_panel, app_panel, case_selector, case_list_preview,
@@ -3210,7 +3333,7 @@ with gr.Blocks(title="Clinical AI Workspace", theme=gr.themes.Soft()) as demo:
             discharge_weekly, discharge_events, discharge_date_box, discharge_out,
             or_history, or_meds, or_surgery, or_extra, or_out,
             handoff_problem, handoff_assessment, handoff_plan, handoff_out,
-            admin_panel, admin_user_selector, admin_user_summary, admin_user_json, admin_cases_json, admin_status, session_timer, renew_btn, session_status, his_receipt, his_payload, his_import_status,
+            admin_panel, admin_user_selector, admin_user_summary, admin_user_json, admin_cases_json, admin_status, session_timer, renew_btn, session_status, his_receipt, his_payload, his_import_status, *retrieval_outputs,
         ],
     )
 
