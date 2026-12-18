@@ -4248,10 +4248,17 @@ IDLE_AUTOSAVE_JS = r"""() => {
     observer.observe(root?.shadowRoot||document.documentElement,{subtree:true,childList:true,characterData:true,attributes:true,attributeFilter:['hidden','style']});
     const resume=()=>{if(checkIdentity()&&dirty&&!saving){if(Date.now()-last>=IDLE)fire();else schedule();}};
     document.addEventListener('visibilitychange',resume);
+    const dischargeFilled=e=>{
+      const id=checkIdentity(),el=find('his-discharge-client-status');
+      if(!id||e.detail!==id||el?.dataset.caseId!==id||!el.dataset.request||el.dataset.filled!==el.dataset.request)return;
+      delete el.dataset.filled;dirty=true;editSeq++;last=Date.now();schedule();
+      say('已帶入病程，閒置 3 分鐘後自動儲存。');
+    };
+    document.addEventListener('clinical-discharge-filled',dischargeFilled);
     window.__clinicalIdleSave={
       done(){saving=false;if(dirty){schedule();}else say('已完成本次自動儲存嘗試，詳見狀態。');},
       manualDone(){if(manualSeq===editSeq){dirty=false;cancel();say('已手動儲存。');window.__clinicalFloatingSave?.saved();}manualSeq=null;},
-      dispose(){cancel();observer.disconnect();for(const type of types)document.removeEventListener(type,activity,true);document.removeEventListener('visibilitychange',resume);}
+      dispose(){cancel();observer.disconnect();for(const type of types)document.removeEventListener(type,activity,true);document.removeEventListener('visibilitychange',resume);document.removeEventListener('clinical-discharge-filled',dischargeFilled);}
     };
     checkIdentity();
     return [];
@@ -4283,7 +4290,7 @@ WORKSPACE_CONTROLS_JS = r"""() => {
     const version=()=>{
       const el=find('clinical-connector-version');
       if(!el)return;
-      const supported=el.dataset.minimum||'0.8.5';
+      const supported=el.dataset.minimum||'0.8.6';
       const raw=find('his-connector-client-status')?.textContent||'';
       const reported=raw.match(/Portal Connector\s+v?(\d+\.\d+\.\d+)/i)?.[1]||'';
       const connected=el.dataset.connectorVersion||'';
@@ -4378,7 +4385,7 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
             register_status = gr.Markdown("")
 
     with gr.Column(visible=False, elem_id="clinical-workspace-panel") as app_panel:
-        gr.Markdown("# Clinical AI Workspace v9.7.11", elem_id="clinical-workspace-top")
+        gr.Markdown("# Clinical AI Workspace v9.7.12", elem_id="clinical-workspace-top")
         retrieval_bridge = gr.HTML(retrieval_marker(None))
         autosave_receipt = gr.Textbox(value="", visible=False, interactive=False)
         autosave_btn = gr.Button("Idle Save", elem_id="clinical-idle-save-trigger")
@@ -4398,10 +4405,11 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
                             choices=[],
                             value=None,
                             label="病人列表（病歷號｜姓名｜年齡｜性別）",
+                            elem_id="his-case-selector",
                             interactive=True,
                         )
-                        load_case_btn = gr.Button("Load Selected Case", variant="primary")
-                        logout_btn = gr.Button("Logout")
+                        load_case_btn = gr.Button("Load Selected Case", variant="primary", elem_id="his-load-case")
+                        logout_btn = gr.Button("Logout", elem_id="his-logout")
                         with gr.Accordion("更改密碼 / Change Password", open=False):
                             old_password_box = gr.Textbox(label="目前密碼", type="password")
                             new_password_box = gr.Textbox(label="新密碼", type="password")
@@ -4427,17 +4435,17 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
                             delete_case_btn = gr.Button("Delete Case", variant="stop")
                         with gr.Row():
                             save_workspace_btn = gr.Button("💾 Save Workspace", elem_id="clinical-manual-save")
-                            reload_workspace_btn = gr.Button("🔄 Reload Workspace")
+                            reload_workspace_btn = gr.Button("🔄 Reload Workspace", elem_id="his-reload-workspace")
                         case_status_message = gr.Markdown("", elem_id="his-case-status")
                         gr.HTML('<div id="clinical-autosave-hint" role="status">有變更時，閒置 3 分鐘自動儲存。</div>')
                         autosave_status = gr.Markdown("", elem_id="clinical-autosave-status")
                         import_records_btn = gr.Button("Refresh Medical Records / 重新擷取病歷", elem_id="his-import-records")
                         gr.HTML("<div id='his-refresh-client-status' role='status'>背景重新擷取目前 Active Case；完整結果獨立儲存，不覆蓋已編輯的病歷。</div>")
                         his_import_status = gr.Markdown("Portal Import Status：等待 Portal Connector。" if HIS_RECORD_IMPORT_ENABLED else "Portal Import Status：病歷匯入未啟用（須院方核准）。", elem_id="his-record-status")
-                        gr.HTML('<span id="his-v05-approval" data-treatment="1" data-refresh="1" data-auto-admission="1" data-auto-refresh="1" data-enabled="' + ("1" if HIS_RECORD_IMPORT_ENABLED else "0") + '"></span>')
+                        gr.HTML('<span id="his-v05-approval" data-treatment="1" data-refresh="1" data-auto-admission="1" data-auto-refresh="1" data-discharge="1" data-enabled="' + ("1" if HIS_RECORD_IMPORT_ENABLED else "0") + '"></span>')
                         gr.HTML("""<section id="his-workspace-retrieval-monitor" data-version="1">
                             <strong>Portal 擷取進度 / Retrieval Progress</strong>
-                            <p id="clinical-connector-version" data-minimum="0.8.5" role="status" aria-live="polite">等待 Connector 連線（建議 V0.8.5）</p>
+                            <p id="clinical-connector-version" data-minimum="0.8.6" role="status" aria-live="polite">等待 Connector 連線（建議 V0.8.6）</p>
                             <p id="his-monitor-status" role="status" aria-live="polite">等待 Connector 連線或開始擷取。</p>
                             <progress id="his-monitor-progress" max="1" value="0" aria-label="病歷擷取進度"></progress>
                             <p id="his-monitor-counts"></p>
@@ -4531,14 +4539,16 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
                                 weekly_out = gr.Textbox(label="Cumulative Weekly Summary", lines=25, elem_classes=["clinical-autosave-field"])
 
                             with gr.Tab("Discharge Note"):
+                                discharge_import_btn = gr.Button("Import latest Progress Note / 自動帶入", elem_id="his-discharge-import", variant="secondary")
+                                gr.HTML('<div id="his-discharge-client-status" role="status" aria-live="polite">由 Portal 最新病程帶入日期及原文（請核對實際出院日期）；需 Connector V0.8.6。</div>')
                                 discharge_weekly = gr.Textbox(label="All weekly summaries (optional)", lines=15, elem_classes=["clinical-autosave-field"])
-                                discharge_events = gr.Textbox(label="Final week events & timeline", lines=10, elem_classes=["clinical-autosave-field"])
-                                discharge_date_box = gr.Textbox(label="Discharge Date（YYYY/MM/DD）", lines=1, elem_classes=["clinical-autosave-field"])
+                                discharge_events = gr.Textbox(label="Final week events & timeline", lines=10, elem_id="his-discharge-events", elem_classes=["clinical-autosave-field"])
+                                discharge_date_box = gr.Textbox(label="Discharge Date（YYYY/MM/DD）", lines=1, elem_id="his-discharge-date", elem_classes=["clinical-autosave-field"])
 
                                 with gr.Row():
                                     discharge_copy = gr.Button("Copy Weekly Output Here", elem_classes=["clinical-autosave-action"])
-                                    discharge_btn = gr.Button("Generate Course and Treatment", elem_classes=["clinical-autosave-action"])
-                                    discharge_clear = gr.Button("Clear", elem_classes=["clinical-autosave-action"])
+                                    discharge_btn = gr.Button("Generate Course and Treatment", elem_id="his-discharge-generate", elem_classes=["clinical-autosave-action"])
+                                    discharge_clear = gr.Button("Clear", elem_id="his-discharge-clear", elem_classes=["clinical-autosave-action"])
 
                                 discharge_out = gr.Textbox(label="Course and Treatment", lines=20, elem_classes=["clinical-autosave-field"])
 
@@ -4839,6 +4849,7 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
     )
     weekly_clear.click(lambda: empty_weekly(), outputs=[weekly_week_range, weekly_assessment, weekly_lab, weekly_exam, weekly_prev, weekly_out])
 
+    discharge_import_btn.click(fn=None, inputs=None, outputs=None, js="""() => { const el=document.getElementById('his-discharge-client-status'); if(el) el.textContent='未偵測到支援此功能的 Connector，請更新至 V0.8.6 並重新整理 Workspace。'; return []; }""", queue=False)
     discharge_copy.click(copy_weekly_to_discharge, inputs=[weekly_out], outputs=[discharge_weekly])
     discharge_btn.click(
         guarded(discharge_note, workspace=True),
