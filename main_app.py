@@ -3145,7 +3145,9 @@ def render_pe(findings):
                 if actual == original or routine_normal_pe(actual) or re.fullmatch(r'(?:unknown|not documented|not assessed|not recorded|not available|n/?a)', actual, re.I): continue
             text=sourced_finding(value, pe=True)
             if text:
-                parts[j]=part[:len(part)-len(part.lstrip())]+text+part[len(part.rstrip()):]
+                # Literal marker only on the changed fragment, not on unchanged
+                # template text or the separate objective/plan rendering.
+                parts[j]=part[:len(part)-len(part.lstrip())]+text.rstrip().removesuffix('***').rstrip()+' ***'+part[len(part.rstrip()):]
         lines.append(''.join(parts))
     return '\n'.join(lines)
 
@@ -4312,7 +4314,7 @@ WORKSPACE_CONTROLS_JS = r"""() => {
     const version=()=>{
       const el=find('clinical-connector-version');
       if(!el)return;
-      const supported=el.dataset.minimum||'0.8.7';
+      const supported=el.dataset.minimum||'0.8.8';
       const raw=find('his-connector-client-status')?.textContent||'';
       const reported=raw.match(/Portal Connector\s+v?(\d+\.\d+\.\d+)/i)?.[1]||'';
       const connected=el.dataset.connectorVersion||'';
@@ -4407,7 +4409,7 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
             register_status = gr.Markdown("")
 
     with gr.Column(visible=False, elem_id="clinical-workspace-panel") as app_panel:
-        gr.Markdown("# Clinical AI Workspace v9.7.13", elem_id="clinical-workspace-top")
+        gr.Markdown("# Clinical AI Workspace v9.7.14", elem_id="clinical-workspace-top")
         retrieval_bridge = gr.HTML(retrieval_marker(None))
         autosave_receipt = gr.Textbox(value="", visible=False, interactive=False)
         autosave_btn = gr.Button("Idle Save", elem_id="clinical-idle-save-trigger")
@@ -4467,7 +4469,7 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
                         gr.HTML('<span id="his-v05-approval" data-treatment="1" data-refresh="1" data-auto-admission="0" data-auto-refresh="1" data-manual-capture="1" data-auto-manual="1" data-discharge="1" data-enabled="' + ("1" if HIS_RECORD_IMPORT_ENABLED else "0") + '"></span>')
                         gr.HTML("""<section id="his-workspace-retrieval-monitor" data-version="1">
                             <strong>Portal 擷取進度 / Retrieval Progress</strong>
-                            <p id="clinical-connector-version" data-minimum="0.8.7" role="status" aria-live="polite">等待 Connector 連線（建議 V0.8.7）</p>
+                            <p id="clinical-connector-version" data-minimum="0.8.8" role="status" aria-live="polite">等待 Connector 連線（建議 V0.8.8）</p>
                             <p id="his-monitor-status" role="status" aria-live="polite">等待 Connector 連線或開始擷取。</p>
                             <progress id="his-monitor-progress" max="1" value="0" aria-label="病歷擷取進度"></progress>
                             <p id="his-monitor-counts"></p>
@@ -4530,7 +4532,7 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
                                     btn2 = gr.Button("Generate Final Admission Note", elem_classes=["clinical-autosave-action"])
                                     btn2_clear = gr.Button("Clear", elem_classes=["clinical-autosave-action"])
 
-                                gr.Markdown("⚠️ 病歷正文不再插入核對標記。未提供的病史、ROS、PE 預設文字僅為可編輯範本，並非已確認的臨床事實；請在複製前依實際問診及檢查修正。影像區的預設正常 CXR 及 unknown (病人自述 日期) 為待人工核對的編輯範本，非實際報告或已完成問診；請修改或刪除後再複製至正式病歷。")
+                                gr.Markdown("⚠️ Admission PE 中實際修改的片段以 `***` 標示，便於人工核對；其餘正文不加標記。未提供的病史、ROS、PE 預設文字僅為可編輯範本，並非已確認的臨床事實；請在複製前依實際問診及檢查修正。影像區的預設正常 CXR 及 unknown (病人自述 日期) 為待人工核對的編輯範本，非實際報告或已完成問診；請修改或刪除後再複製至正式病歷。")
                                 output2 = gr.Textbox(label="Final Admission Note（可編輯）", lines=30, **copy_textbox_options(), elem_classes=["clinical-autosave-field"])
                                 with gr.Accordion("分段複製 / Copy by section", open=False):
                                     admission_copy_section = gr.Dropdown(choices=list(SECTION_HEADERS), value="Patient History", label="區段")
@@ -4562,7 +4564,7 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
 
                             with gr.Tab("Discharge Note"):
                                 discharge_import_btn = gr.Button("Import latest Progress Note / 自動帶入", elem_id="his-discharge-import", variant="secondary")
-                                gr.HTML('<div id="his-discharge-client-status" role="status" aria-live="polite">由 Portal 最新病程帶入日期及原文（請核對實際出院日期）；需 Connector V0.8.7。</div>')
+                                gr.HTML('<div id="his-discharge-client-status" role="status" aria-live="polite">由 Portal 最新病程帶入日期及原文（請核對實際出院日期）；需 Connector V0.8.8。</div>')
                                 discharge_weekly = gr.Textbox(label="All weekly summaries (optional)", lines=15, elem_classes=["clinical-autosave-field"])
                                 discharge_events = gr.Textbox(label="Final week events & timeline", lines=10, elem_id="his-discharge-events", elem_classes=["clinical-autosave-field"])
                                 discharge_date_box = gr.Textbox(label="Discharge Date（YYYY/MM/DD）", lines=1, elem_id="his-discharge-date", elem_classes=["clinical-autosave-field"])
@@ -4730,7 +4732,7 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
     )
     create_event.success(fn=None, inputs=None, outputs=None, js="""() => { window.dispatchEvent(new CustomEvent('clinical-his-case-created')); }""", queue=False)
     import_his_btn.click(fn=None, inputs=None, outputs=None, js="""() => { const el = document.getElementById('his-connector-client-status'); if(el) el.textContent = '已發出查詢要求，需安裝相容 Connector。'; window.dispatchEvent(new CustomEvent('clinical-his-import-patient')); }""", queue=False)
-    import_records_btn.click(fn=None, inputs=None, outputs=None, js="""() => { const el=document.getElementById('his-refresh-client-status'); if(el) el.textContent='未收到 Connector 操作；請確認已更新至 V0.8.7 並重新整理頁面。'; window.dispatchEvent(new CustomEvent('clinical-his-import-records')); }""", queue=False)
+    import_records_btn.click(fn=None, inputs=None, outputs=None, js="""() => { const el=document.getElementById('his-refresh-client-status'); if(el) el.textContent='未收到 Connector 操作；請確認已更新至 V0.8.8 並重新整理頁面。'; window.dispatchEvent(new CustomEvent('clinical-his-import-records')); }""", queue=False)
 
     his_apply_btn.click(
         guarded(apply_his_records, workspace=True),
@@ -4871,7 +4873,7 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
     )
     weekly_clear.click(lambda: empty_weekly(), outputs=[weekly_week_range, weekly_assessment, weekly_lab, weekly_exam, weekly_prev, weekly_out])
 
-    discharge_import_btn.click(fn=None, inputs=None, outputs=None, js="""() => { const el=document.getElementById('his-discharge-client-status'); if(el) el.textContent='未偵測到支援此功能的 Connector，請更新至 V0.8.7 並重新整理 Workspace。'; return []; }""", queue=False)
+    discharge_import_btn.click(fn=None, inputs=None, outputs=None, js="""() => { const el=document.getElementById('his-discharge-client-status'); if(el) el.textContent='未偵測到支援此功能的 Connector，請更新至 V0.8.8 並重新整理 Workspace。'; return []; }""", queue=False)
     discharge_copy.click(copy_weekly_to_discharge, inputs=[weekly_out], outputs=[discharge_weekly])
     discharge_btn.click(
         guarded(discharge_note, workspace=True),
