@@ -4235,7 +4235,7 @@ IDLE_AUTOSAVE_JS = r"""() => {
          (e.type==='click'&&has('.clinical-autosave-action'))){
         dirty=true;editSeq++;
       }
-      if(e.type==='click'&&has('#clinical-manual-save')){
+      if(e.type==='click'&&(has('#clinical-manual-save')||has('#clinical-floating-save'))){
         manualSeq=editSeq;
       }
       if(dirty){last=Date.now();schedule();say('有尚未儲存的變更，閒置 3 分鐘後自動儲存。');}
@@ -4250,10 +4250,76 @@ IDLE_AUTOSAVE_JS = r"""() => {
     document.addEventListener('visibilitychange',resume);
     window.__clinicalIdleSave={
       done(){saving=false;if(dirty){schedule();}else say('已完成本次自動儲存嘗試，詳見狀態。');},
-      manualDone(){if(manualSeq===editSeq){dirty=false;cancel();say('已手動儲存。');}manualSeq=null;},
+      manualDone(){if(manualSeq===editSeq){dirty=false;cancel();say('已手動儲存。');window.__clinicalFloatingSave?.saved();}manualSeq=null;},
       dispose(){cancel();observer.disconnect();for(const type of types)document.removeEventListener(type,activity,true);document.removeEventListener('visibilitychange',resume);}
     };
     checkIdentity();
+    return [];
+}"""
+
+# Fixed control uses the existing authenticated Gradio Save Workspace callback.
+# It has no storage/API route of its own and never saves on scrolling.
+WORKSPACE_CONTROLS_JS = r"""() => {
+    window.__clinicalFloatingSave?.dispose?.();
+    const root=document.querySelector('gradio-app');
+    const find=id=>document.getElementById(id)||root?.shadowRoot?.getElementById(id);
+    const visible=el=>!!el?.getClientRects().length;
+    const button=document.createElement('button');
+    button.id='clinical-floating-save';button.type='button';button.textContent='💾 儲存';
+    button.title='儲存目前 Case（Save Workspace）';
+    button.setAttribute('aria-label','儲存目前 Case');
+    button.style.cssText='position:fixed;right:18px;bottom:72px;z-index:1000;min-width:88px;height:44px;padding:0 12px;border:1px solid #64748b;border-radius:22px;background:#334155;color:white;font-size:15px;font-weight:600;box-shadow:0 2px 8px #0003;cursor:pointer;display:none;';
+    document.body.append(button);
+    const target=()=>{
+      const host=find('clinical-manual-save'),summary=find('his-current-case'),panel=find('clinical-workspace-panel');
+      const original=host?.matches('button')?host:host?.querySelector('button');
+      if(!visible(panel)||!visible(summary)||!visible(original))return null;
+      const id=[...summary.querySelectorAll('li')].find(li=>li.querySelector('strong')?.textContent.trim()==='Case ID:');
+      if(!id||!/(?:Case ID:)\s*[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\s*$/i.test(id.textContent.trim()))return null;
+      return original;
+    };
+    let legacy='',feedbackTimer=null,frame=null,disposed=false;
+    const compare=(a,b)=>{const x=a.split('.').map(Number),y=b.split('.').map(Number);for(let i=0;i<3;i++){const d=(x[i]||0)-(y[i]||0);if(d)return d;}return 0;};
+    const version=()=>{
+      const el=find('clinical-connector-version');
+      if(!el)return;
+      const supported=el.dataset.minimum||'0.8.5';
+      const raw=find('his-connector-client-status')?.textContent||'';
+      const reported=raw.match(/Portal Connector\s+v?(\d+\.\d+\.\d+)/i)?.[1]||'';
+      const connected=el.dataset.connectorVersion||'';
+      if(reported&&compare(reported,supported)<0)legacy=reported;
+      if(connected&&compare(connected,supported)<0)legacy=connected;
+      const actual=connected||reported;
+      const message=legacy?'偵測到舊版 Connector V'+legacy+'。請到 edge://extensions 停用舊版，更新至 V'+supported+' 並重新整理 Workspace。':
+        actual?'Connector V'+actual+' 已連線':'等待 Connector 連線（建議 V'+supported+'）';
+      if(el.textContent!==message)el.textContent=message;
+      const color=legacy?'#ea8b28':'inherit';
+      if(el.style.color!==color&&(!legacy||el.style.color!=='rgb(234, 139, 40)'))el.style.color=color;
+    };
+    function update(){
+      if(disposed)return;
+      const original=target();
+      button.style.display=original?'block':'none';
+      button.disabled=!original||original.disabled||original.getAttribute('aria-disabled')==='true';
+      button.style.opacity=button.disabled?'0.55':'1';
+      button.style.cursor=button.disabled?'not-allowed':'pointer';
+      version();
+    }
+    const queue=()=>{if(frame===null)frame=requestAnimationFrame(()=>{frame=null;update();});};
+    button.addEventListener('click',e=>{
+      if(!e.isTrusted)return;
+      const original=target();
+      if(!original||original.disabled||original.getAttribute('aria-disabled')==='true')return;
+      original.click();
+    });
+    const observer=new MutationObserver(changes=>{if(changes.some(m=>m.target!==button&&!button.contains(m.target)))queue();});
+    observer.observe(root?.shadowRoot||document.documentElement,{subtree:true,childList:true,characterData:true,attributes:true,attributeFilter:['hidden','style','class','disabled','aria-disabled','data-connector-version']});
+    window.addEventListener('resize',queue);
+    window.__clinicalFloatingSave={
+      saved(){clearTimeout(feedbackTimer);button.textContent='✓ 已儲存';feedbackTimer=setTimeout(()=>{button.textContent='💾 儲存';},1800);},
+      dispose(){disposed=true;observer.disconnect();window.removeEventListener('resize',queue);if(frame!==null)cancelAnimationFrame(frame);clearTimeout(feedbackTimer);button.remove();}
+    };
+    update();
     return [];
 }"""
 
@@ -4312,7 +4378,7 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
             register_status = gr.Markdown("")
 
     with gr.Column(visible=False, elem_id="clinical-workspace-panel") as app_panel:
-        gr.Markdown("# Clinical AI Workspace v9.7.10", elem_id="clinical-workspace-top")
+        gr.Markdown("# Clinical AI Workspace v9.7.11", elem_id="clinical-workspace-top")
         retrieval_bridge = gr.HTML(retrieval_marker(None))
         autosave_receipt = gr.Textbox(value="", visible=False, interactive=False)
         autosave_btn = gr.Button("Idle Save", elem_id="clinical-idle-save-trigger")
@@ -4371,6 +4437,7 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
                         gr.HTML('<span id="his-v05-approval" data-treatment="1" data-refresh="1" data-auto-admission="1" data-auto-refresh="1" data-enabled="' + ("1" if HIS_RECORD_IMPORT_ENABLED else "0") + '"></span>')
                         gr.HTML("""<section id="his-workspace-retrieval-monitor" data-version="1">
                             <strong>Portal 擷取進度 / Retrieval Progress</strong>
+                            <p id="clinical-connector-version" data-minimum="0.8.5" role="status" aria-live="polite">等待 Connector 連線（建議 V0.8.5）</p>
                             <p id="his-monitor-status" role="status" aria-live="polite">等待 Connector 連線或開始擷取。</p>
                             <progress id="his-monitor-progress" max="1" value="0" aria-label="病歷擷取進度"></progress>
                             <p id="his-monitor-counts"></p>
@@ -4495,7 +4562,7 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
                 field_map = {key: (label, default) for key, label, default in RETRIEVAL_FIELDS}
                 axis = '<div class="retrieval-axis" aria-hidden="true">' + ''.join(f'<span><span>{code}</span></span>' for code in RETRIEVAL_SLIDER_CODES) + '</div>'
                 for title, color, group in RETRIEVAL_GROUPS:
-                    with gr.Accordion(title, open=True, elem_classes=["retrieval-group", color]):
+                    with gr.Accordion(title, open=False, elem_classes=["retrieval-group", color]):
                         for key in group:
                             label, default = field_map[key]
                             with gr.Row(equal_height=False):
@@ -4544,6 +4611,7 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
     demo.load(fn=None, inputs=None, outputs=None, js=SESSION_COUNTDOWN_JS, queue=False)
     demo.load(fn=None, inputs=None, outputs=None, js=BACK_TO_TOP_JS, queue=False)
     demo.load(fn=None, inputs=None, outputs=None, js=IDLE_AUTOSAVE_JS, queue=False)
+    demo.load(fn=None, inputs=None, outputs=None, js=WORKSPACE_CONTROLS_JS, queue=False)
     session_timer.tick(check_session_timer, inputs=[browser_session, user_state, session_status], outputs=[session_status, session_timer], queue=False, show_progress="hidden")
     renew_btn.click(renew_login, inputs=[browser_session, user_state], outputs=[session_status], queue=False)
     logout_btn.click(
