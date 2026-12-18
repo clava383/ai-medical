@@ -2357,7 +2357,7 @@ def format_er_chief(raw):
     return source
 
 
-def apply_his_records(username, case_id, raw_payload, *visible_fields):
+def apply_his_records(username, case_id, raw_payload, *visible_fields, from_saved_refresh=False):
     if not HIS_RECORD_IMPORT_ENABLED:
         raise gr.Error("病歷匯入尚未啟用。須在院方核准的環境設定 HIS_RECORD_IMPORT_ENABLED=1。")
     case = require_case(username, case_id)
@@ -2372,7 +2372,7 @@ def apply_his_records(username, case_id, raw_payload, *visible_fields):
     if payload.get("case_id") != case_id or payload.get("mrn") != case.get("mrn") or case.get("status") != "active":
         raise gr.Error("Case ID、MRN 或住院狀態不相符，停止匯入。")
     refresh = payload.get("refresh", False)
-    if type(refresh) is not bool:
+    if type(refresh) is not bool or (from_saved_refresh and not refresh):
         raise gr.Error("重新擷取格式不符。")
     manual_initial = payload.get("manual_initial", False)
     if type(manual_initial) is not bool or (manual_initial and refresh):
@@ -2420,29 +2420,37 @@ def apply_his_records(username, case_id, raw_payload, *visible_fields):
         and all(not str(x or "").strip() or explicit_admission_date(x)==explicit_admission_date(records.get("admission_date")) for x in (merged[2*len(keys)], s2old.get("admission_date")))):
         auto_chief = format_er_chief(raw_chief)
     applied, skipped = [], []
+    admission_fields, stage2_fields = set(), set()
     def mutate(c):
         if c.get("mrn") != payload["mrn"] or c.get("status") != "active":
             raise gr.Error("Case 已變更，停止匯入。")
         if manual_initial and not portal_initial_pending(c):
             raise gr.Error("首次擷取已完成，請重新按擷取病歷。")
         if refresh:
-            # A confirmed new capture is separate from clinician-edited admission inputs.
-            # Keep only the latest approved refresh; never merge partial report text into older data.
+            # Preserve the independent snapshot for future Weekly/Discharge.
+            # A complete automatic capture, or a manually approved Preview,
+            # may ALSO fill empty Admission inputs; never replace different text.
             previous = c.get("portal_refresh") or {}
-            if previous.get("retrieved_at") and parse_stored_timestamp(previous["retrieved_at"]) > parse_stored_timestamp(retrieved_at):
-                raise gr.Error("此預覽比已儲存的重新擷取資料更舊，停止匯入。")
-            c["portal_refresh"] = {"retrieved_at": retrieved_at, "confirmed_at": now_iso(), "records": deepcopy(records),
-                                   "settings": settings, "partial": payload["partial"], "latest_admission_length": n}
-            applied.append("最新重新擷取資料（獨立保存；原 Admission／Weekly／Discharge 不變）")
-            c.setdefault("his_import_log", []).append({"time": now_iso(), "source": "HIS Connector Refresh", "fields": list(records)})
-            c["his_import_log"] = c["his_import_log"][-50:]
-            return
+            if from_saved_refresh:
+                if (previous.get("retrieved_at") != retrieved_at or previous.get("records") != records
+                        or previous.get("partial") != payload["partial"] or previous.get("latest_admission_length", 0) != n
+                        or previous.get("settings") != settings):
+                    raise gr.Error("最新擷取資料已變更，請重新載入 Case 並核對後再帶入。")
+            else:
+                if previous.get("retrieved_at") and parse_stored_timestamp(previous["retrieved_at"]) > parse_stored_timestamp(retrieved_at):
+                    raise gr.Error("此預覽比已儲存的重新擷取資料更舊，停止匯入。")
+                c["portal_refresh"] = {"retrieved_at": retrieved_at, "confirmed_at": now_iso(), "records": deepcopy(records),
+                                       "settings": settings, "partial": payload["partial"], "latest_admission_length": n}
+                applied.append("最新重新擷取資料（獨立保存）")
+                c.setdefault("his_import_log", []).append({"time": now_iso(), "source": "HIS Connector Refresh", "fields": list(records)})
+                c["his_import_log"] = c["his_import_log"][-50:]
         s1, s2 = c["admission"]["stage1"], c["admission"]["stage2"]
         for k, val in records.items():
             val = val.strip()
             if not val:
                 continue
-            if k == "er_admission_chief":
+            if k == "er_admission_chief" or (refresh and k == "admission_date"):
+                # A later refresh must not change the original admission date or CC.
                 continue
             if k == "admission_date":
                 try:
@@ -2454,13 +2462,35 @@ def apply_his_records(username, case_id, raw_payload, *visible_fields):
             else:
                 i = keys.index(k)
                 targets = [(s1, i), (s2, i+len(keys))]
+            if refresh:
+                # Independently protect the saved and visible value of each stage.
+                # A different Stage 2 value must NOT block an empty Stage 1.
+                for stage, i in targets:
+                    label = ("Stage 1 " if stage is s1 else "Stage 2 ") + k
+                    saved, shown = str(stage.get(k) or "").strip(), str(merged[i] or "").strip()
+                    if saved not in ("", val) or shown not in ("", val):
+                        skipped.append(label + " (已有不同內容)")
+                        continue
+                    if saved == val and shown == val:
+                        skipped.append(label + " (已帶入)")
+                        continue
+                    stage[k] = val
+                    merged[i] = val
+                    applied.append(label)
+                    admission_fields.add(k)
+                    if stage is s2:
+                        stage2_fields.add(k)
+                continue
             if any(any(str(x or "").strip() not in ("", val) for x in (stage.get(k), merged[i])) for stage, i in targets):
                 skipped.append(k + " (已有內容)")
                 continue
             for stage, i in targets:
                 stage[k] = val
                 merged[i] = val
+                if stage is s2:
+                    stage2_fields.add(k)
             applied.append(k)
+            admission_fields.add(k)
         if auto_chief:
             if (explicit_admission_date(s2.get("admission_date")) == explicit_admission_date(records.get("admission_date"))
                 and "emergency_notes" in applied
@@ -2472,7 +2502,7 @@ def apply_his_records(username, case_id, raw_payload, *visible_fields):
                 skipped.append("Chief Complaint（已有內容或入院資料不一致）")
         elif raw_chief:
             skipped.append("Chief Complaint（已有內容或無法核對來源）")
-        if "history_text" in applied or "outpatient_notes" in applied:
+        if "history_text" in stage2_fields or "outpatient_notes" in stage2_fields:
             # Use the actual Stage 2 values, not an incoming record that was rejected.
             def effective_field(key):
                 saved = str(s2.get(key) or "").strip()
@@ -2488,7 +2518,7 @@ def apply_his_records(username, case_id, raw_payload, *visible_fields):
                 skipped.append("diagnosis (已儲存與畫面來源不一致，請核對)")
             else:
                 # The connector's explicit latest-stay prefix is authoritative when present.
-                prior = (latest if "history_text" in applied and "latest_admission_length" in payload
+                prior = (latest if "history_text" in stage2_fields and "latest_admission_length" in payload
                          else latest_history_for_diagnosis(history_source))
                 dx = clean_derived_diagnosis(extract_prior_discharge_diagnosis(prior))
                 source = "上次出院診斷"
@@ -2501,15 +2531,45 @@ def apply_his_records(username, case_id, raw_payload, *visible_fields):
                     applied.append(f"diagnosis ({source}，需人工核對 Active/Underlying)")
                 else:
                     skipped.append("diagnosis (無可確認出院或門診診斷，請人工核對)")
-        if applied:
-            c["portal_initial_capture"] = "complete"
-            c["portal_initial_capture_partial"] = bool(payload.get("partial", False))
+        if admission_fields or (applied and not refresh):
+            # On refresh, preserve the historical first-capture state and warning.
+            if not refresh or c.get("portal_initial_capture") != "complete":
+                c["portal_initial_capture"] = "complete"
+                c["portal_initial_capture_partial"] = bool(payload.get("partial", False))
             remember_synced_stage2(c)
-            c.setdefault("his_import_log", []).append({"time": now_iso(), "source": "HIS Connector", "fields": applied[:]})
+            c.setdefault("his_import_log", []).append({"time": now_iso(), "source": "HIS Connector Refresh → Admission" if refresh else "HIS Connector", "fields": [x for x in applied if x != "最新重新擷取資料（獨立保存）"]})
             c["his_import_log"] = c["his_import_log"][-50:]
-    updated = update_case(username, case_id, mutate)
+    updated = update_case(username, case_id, mutate, skip_unchanged=from_saved_refresh)
     msg = "Portal Import Status｜已匯入：" + (", ".join(applied) or "無") + "｜略過：" + (", ".join(skipped) or "無") + ("｜部分擷取，請核對缺漏" if payload.get("partial") else "")
+    if refresh and not admission_fields:
+        msg += "｜Admission 沒有可補入的空白欄位"
     return (*merged, patient_summary_md(updated), msg, "")
+
+
+def apply_saved_portal_refresh(username, case_id, confirmed, summary, *visible_fields):
+    """Explicitly fill Admission from this Case's already approved snapshot.
+    Works after reloading the browser or Connector without another Portal read.
+    """
+    if not HIS_RECORD_IMPORT_ENABLED:
+        raise gr.Error("病歷匯入尚未啟用（須院方核准）。")
+    if confirmed is not True:
+        raise gr.Error("請先勾選已核對病人與最新擷取資料。")
+    case = require_case(username, case_id)
+    refresh = case.get("portal_refresh") or {}
+    if case.get("status") != "active" or not isinstance(refresh.get("records"), dict) or not refresh.get("retrieved_at"):
+        raise gr.Error("目前 Case 沒有已儲存的重新擷取資料；請先擷取，若有缺漏請由 Connector Preview 核對匯入。")
+    # Bind the manual action to the currently displayed patient and snapshot.
+    lines = str(summary or "").splitlines()
+    expected = f"- **最近重新擷取:** {refresh['retrieved_at']}" + ("（部分擷取，需核對）" if refresh.get("partial") else "")
+    if f"- **Case ID:** {case_id}" not in lines or f"- **病歷號 MRN:** {case.get('mrn', '')}" not in lines or expected not in lines:
+        raise gr.Error("畫面 Case 或最新擷取時間與已儲存資料不符；請 Reload Workspace 後重新核對。")
+    payload = {"case_id": case_id, "mrn": case["mrn"], "refresh": True,
+               "records": refresh["records"], "retrieval_settings": refresh.get("settings"),
+               "partial": refresh.get("partial"), "retrieved_at": refresh["retrieved_at"],
+               "latest_admission_length": refresh.get("latest_admission_length", 0)}
+    result = apply_his_records(username, case_id, json.dumps(payload, ensure_ascii=False, separators=(",", ":")), *visible_fields, from_saved_refresh=True)
+    # Do not clear any unsubmitted Connector transport payload.
+    return (*result[:-1], False)
 
 
 def refresh_sidebar_ui(username, status_filter, keyword, selected_case_id):
@@ -4316,7 +4376,7 @@ WORKSPACE_CONTROLS_JS = r"""() => {
     const version=()=>{
       const el=find('clinical-connector-version');
       if(!el)return;
-      const supported=el.dataset.minimum||'0.8.10';
+      const supported=el.dataset.minimum||'0.8.11';
       const raw=find('his-connector-client-status')?.textContent||'';
       const reported=raw.match(/Portal Connector\s+v?(\d+\.\d+\.\d+)/i)?.[1]||'';
       const connected=el.dataset.connectorVersion||'';
@@ -4411,7 +4471,7 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
             register_status = gr.Markdown("")
 
     with gr.Column(visible=False, elem_id="clinical-workspace-panel") as app_panel:
-        gr.Markdown("# Clinical AI Workspace v9.7.16", elem_id="clinical-workspace-top")
+        gr.Markdown("# Clinical AI Workspace v9.7.17", elem_id="clinical-workspace-top")
         retrieval_bridge = gr.HTML(retrieval_marker(None))
         autosave_receipt = gr.Textbox(value="", visible=False, interactive=False)
         autosave_btn = gr.Button("Idle Save", elem_id="clinical-idle-save-trigger")
@@ -4466,12 +4526,12 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
                         gr.HTML('<div id="clinical-autosave-hint" role="status">有變更時，閒置 3 分鐘自動儲存。</div>')
                         autosave_status = gr.Markdown("", elem_id="clinical-autosave-status")
                         import_records_btn = gr.Button("Retrieve Medical Records / 擷取病歷", elem_id="his-import-records")
-                        gr.HTML("<div id='his-refresh-client-status' role='status'>按下才開始背景擷取目前 Active Case。首次帶入 Admission；之後重新擷取獨立保存，不覆蓋已編輯病歷。</div>")
+                        gr.HTML("<div id='his-refresh-client-status' role='status'>按下才開始背景擷取目前 Active Case。擷取成功補入空白 Admission；重新擷取另保留獨立資料，不覆蓋已有內容。</div>")
                         his_import_status = gr.Markdown("Portal Import Status：等待 Portal Connector。" if HIS_RECORD_IMPORT_ENABLED else "Portal Import Status：病歷匯入未啟用（須院方核准）。", elem_id="his-record-status")
                         gr.HTML('<span id="his-v05-approval" data-treatment="1" data-refresh="1" data-auto-admission="0" data-auto-refresh="1" data-manual-capture="1" data-auto-manual="1" data-discharge="1" data-enabled="' + ("1" if HIS_RECORD_IMPORT_ENABLED else "0") + '"></span>')
                         gr.HTML("""<section id="his-workspace-retrieval-monitor" data-version="1">
                             <strong>Portal 擷取進度 / Retrieval Progress</strong>
-                            <p id="clinical-connector-version" data-minimum="0.8.10" role="status" aria-live="polite">等待 Connector 連線（建議 V0.8.10）</p>
+                            <p id="clinical-connector-version" data-minimum="0.8.11" role="status" aria-live="polite">等待 Connector 連線（建議 V0.8.11）</p>
                             <p id="his-monitor-status" role="status" aria-live="polite">等待 Connector 連線或開始擷取。</p>
                             <progress id="his-monitor-progress" max="1" value="0" aria-label="病歷擷取進度"></progress>
                             <p id="his-monitor-counts"></p>
@@ -4480,8 +4540,11 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
                             <p id="his-monitor-import" role="status"></p>
                             <button type="button" id="his-monitor-preview" disabled>開啟 Connector Preview</button>
                             <button type="button" id="his-monitor-debug" aria-expanded="false">進階除錯</button>
-                            <p>建立 Case 不啟動擷取。按「擷取病歷」後，無錯誤或待核對項目才自動匯入；首次擷取帶入 Admission，後續重新擷取獨立保存。有缺漏先檢查 Preview 再手動匯入。身分或權限疑慮仍停止匯入。進度與錯誤僅於本機同步。</p>
+                            <p>建立 Case 不啟動擷取。按「擷取病歷」後，無錯誤或待核對項目才自動匯入空白 Admission 欄位；重新擷取也會獨立保存。有缺漏先檢查 Preview 再手動匯入。身分或權限疑慮仍停止匯入。進度與錯誤僅於本機同步。</p>
                         </section>""")
+                        with gr.Row():
+                            saved_refresh_confirm = gr.Checkbox(value=False, label="我已核對目前病人、最新擷取資料及院方核准的資料處理環境。")
+                            saved_refresh_apply = gr.Button("將已儲存的最新擷取資料帶入 Admission", elem_id="his-apply-saved-refresh", interactive=False)
                         with gr.Column(elem_id="his-bridge-transport"):
                             gr.Markdown("**進階除錯：** 此區供 Connector 傳輸及例外排查；只有在 Preview 已完成核對、目標 Case 正確且已確認未送出時，才可手動 Apply。若匯入結果不明，請先核對 Workspace，不要重複送出。")
                             his_receipt = gr.Textbox(label="Last created case receipt", interactive=False, elem_id="his-created-receipt")
@@ -4566,7 +4629,7 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
 
                             with gr.Tab("Discharge Note"):
                                 discharge_import_btn = gr.Button("Import latest Progress Note / 自動帶入", elem_id="his-discharge-import", variant="secondary")
-                                gr.HTML('<div id="his-discharge-client-status" role="status" aria-live="polite">由 Portal 最新病程帶入日期及原文（請核對實際出院日期）；需 Connector V0.8.10。</div>')
+                                gr.HTML('<div id="his-discharge-client-status" role="status" aria-live="polite">由 Portal 最新病程帶入日期及原文（請核對實際出院日期）；需 Connector V0.8.11。</div>')
                                 discharge_weekly = gr.Textbox(label="All weekly summaries (optional)", lines=15, elem_classes=["clinical-autosave-field"])
                                 discharge_events = gr.Textbox(label="Final week events & timeline", lines=10, elem_id="his-discharge-events", elem_classes=["clinical-autosave-field"])
                                 discharge_date_box = gr.Textbox(label="Discharge Date（YYYY/MM/DD）", lines=1, elem_id="his-discharge-date", elem_classes=["clinical-autosave-field"])
@@ -4734,9 +4797,9 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
     )
     create_event.success(fn=None, inputs=None, outputs=None, js="""() => { window.dispatchEvent(new CustomEvent('clinical-his-case-created')); }""", queue=False)
     import_his_btn.click(fn=None, inputs=None, outputs=None, js="""() => { const el = document.getElementById('his-connector-client-status'); if(el) el.textContent = '已發出查詢要求，需安裝相容 Connector。'; window.dispatchEvent(new CustomEvent('clinical-his-import-patient')); }""", queue=False)
-    import_records_btn.click(fn=None, inputs=None, outputs=None, js="""() => { const el=document.getElementById('his-refresh-client-status'); if(el) el.textContent='未收到 Connector 操作；請確認已更新至 V0.8.10 並重新整理頁面。'; window.dispatchEvent(new CustomEvent('clinical-his-import-records')); }""", queue=False)
+    import_records_btn.click(fn=None, inputs=None, outputs=None, js="""() => { const el=document.getElementById('his-refresh-client-status'); if(el) el.textContent='未收到 Connector 操作；請確認已更新至 V0.8.11 並重新整理頁面。'; window.dispatchEvent(new CustomEvent('clinical-his-import-records')); }""", queue=False)
 
-    his_apply_btn.click(
+    his_apply_event = his_apply_btn.click(
         guarded(apply_his_records, workspace=True),
         inputs=[browser_session, user_state, workspace_user_state, selected_case_id, his_payload,
             history1, outpatient1, emergency1, consult1, labs1, treatment1,
@@ -4745,6 +4808,18 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
             history2, outpatient2, emergency2, consult2, labs2, treatment2, admission_date2, diagnosis2, chief1, chief2,
             case_summary, his_import_status, his_payload, session_status],
     )
+    his_apply_event.success(fn=lambda: (False, gr.update(interactive=False)), inputs=[], outputs=[saved_refresh_confirm, saved_refresh_apply], queue=False)
+    saved_refresh_confirm.change(fn=lambda checked: gr.update(interactive=bool(checked)), inputs=[saved_refresh_confirm], outputs=[saved_refresh_apply], queue=False)
+    saved_refresh_apply.click(
+        guarded(apply_saved_portal_refresh, workspace=True),
+        inputs=[browser_session, user_state, workspace_user_state, selected_case_id, saved_refresh_confirm, case_summary,
+            history1, outpatient1, emergency1, consult1, labs1, treatment1,
+            history2, outpatient2, emergency2, consult2, labs2, treatment2, admission_date2, diagnosis2, chief1, chief2],
+        outputs=[history1, outpatient1, emergency1, consult1, labs1, treatment1,
+            history2, outpatient2, emergency2, consult2, labs2, treatment2, admission_date2, diagnosis2, chief1, chief2,
+            case_summary, his_import_status, saved_refresh_confirm, session_status],
+    )
+    selected_case_id.change(fn=lambda: (False, gr.update(interactive=False)), inputs=[], outputs=[saved_refresh_confirm, saved_refresh_apply], queue=False)
     load_case_btn.click(
         guarded(load_selected_case, workspace=True),
         inputs=[browser_session, user_state, workspace_user_state, case_selector],
@@ -4875,7 +4950,7 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
     )
     weekly_clear.click(lambda: empty_weekly(), outputs=[weekly_week_range, weekly_assessment, weekly_lab, weekly_exam, weekly_prev, weekly_out])
 
-    discharge_import_btn.click(fn=None, inputs=None, outputs=None, js="""() => { const el=document.getElementById('his-discharge-client-status'); if(el) el.textContent='未偵測到支援此功能的 Connector，請更新至 V0.8.10 並重新整理 Workspace。'; return []; }""", queue=False)
+    discharge_import_btn.click(fn=None, inputs=None, outputs=None, js="""() => { const el=document.getElementById('his-discharge-client-status'); if(el) el.textContent='未偵測到支援此功能的 Connector，請更新至 V0.8.11 並重新整理 Workspace。'; return []; }""", queue=False)
     discharge_copy.click(copy_weekly_to_discharge, inputs=[weekly_out], outputs=[discharge_weekly])
     discharge_btn.click(
         guarded(discharge_note, workspace=True),
