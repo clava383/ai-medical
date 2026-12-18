@@ -793,6 +793,8 @@ def delete_registered_user(current_username: str, target_username: str):
     )
 
 
+CASE_DB_LOCK = threading.RLock()
+
 def load_db(username: str) -> dict:
     try:
         return normalize_metadata_times(json.loads(user_case_db_path(username).read_text(encoding="utf-8")), "cases")
@@ -801,7 +803,14 @@ def load_db(username: str) -> dict:
 
 
 def save_db(username: str, db: dict) -> None:
-    user_case_db_path(username).write_text(json.dumps(db, ensure_ascii=False, indent=2), encoding="utf-8")
+    path = user_case_db_path(username)
+    tmp = path.with_name(path.name + "." + uuid.uuid4().hex + ".tmp")
+    with CASE_DB_LOCK:
+        try:
+            tmp.write_text(json.dumps(db, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
 
 
 def get_case_by_id(username: str, case_id: str):
@@ -812,16 +821,20 @@ def get_case_by_id(username: str, case_id: str):
     return None
 
 
-def update_case(username: str, case_id: str, mutate_fn):
-    db = load_db(username)
-    for idx, case in enumerate(db.get("cases", [])):
-        if case["id"] == case_id:
-            case_copy = deepcopy(case)
-            mutate_fn(case_copy)
-            case_copy["updated_at"] = now_iso()
-            db["cases"][idx] = case_copy
-            save_db(username, db)
-            return case_copy
+def update_case(username: str, case_id: str, mutate_fn, *, skip_unchanged=False):
+    with CASE_DB_LOCK:
+        db = load_db(username)
+        for idx, case in enumerate(db.get("cases", [])):
+            if case["id"] == case_id:
+                case_copy = deepcopy(case)
+                mutate_fn(case_copy)
+                if skip_unchanged and case_copy == case:
+                    return case
+                case_copy["updated_at"] = now_iso()
+                case_copy["workspace_revision"] = uuid.uuid4().hex
+                db["cases"][idx] = case_copy
+                save_db(username, db)
+                return case_copy
     raise ValueError("Case not found")
 
 
@@ -1299,7 +1312,7 @@ def patient_summary_md(case: dict | None) -> str:
         f"- **性別 Sex:** {case.get('sex', '')}\n"
         f"- **Status:** {status_text}\n"
         f"- **Created:** {case.get('created_at', '')}\n"
-        f"- **Updated:** {case.get('updated_at', '')}" + refresh_note
+        f"- **Updated:** {case.get('updated_at', '')}" + refresh_note + "\n\n<!-- clinical-workspace-revision:" + case.get("workspace_revision", "") + " -->"
     )
 
 
@@ -2073,14 +2086,15 @@ def create_case(username, mrn, name, age, sex, status_filter, keyword):
         raise gr.Error("請完整填寫 病歷號、姓名、年齡，並選擇 M 或 F。")
 
     username = require_user(username)
-    db = load_db(username)
-    for case in db.get("cases", []):
-        if case.get("mrn") == mrn and case.get("status") == "active":
-            raise gr.Error("已有相同病歷號的 active case。")
-
-    case = default_case_record(mrn, name, age, sex)
-    db["cases"].append(case)
-    save_db(username, db)
+    with CASE_DB_LOCK:
+        db = load_db(username)
+        for case in db.get("cases", []):
+            if case.get("mrn") == mrn and case.get("status") == "active":
+                raise gr.Error("已有相同病歷號的 active case。")
+        case = default_case_record(mrn, name, age, sex)
+        case["workspace_revision"] = uuid.uuid4().hex
+        db["cases"].append(case)
+        save_db(username, db)
 
     sidebar_dropdown, sidebar_md, selected_case_id = sync_sidebar(username, "Active", "", case["id"])
     receipt = json.dumps({"event": "case_created", "case_id": case["id"], "mrn": mrn, "created_at": case["created_at"]}, ensure_ascii=False)
@@ -2157,9 +2171,10 @@ def restore_case(username, case_id, status_filter, keyword):
 def delete_case(username, case_id, status_filter, keyword):
     case = require_case(username, case_id)
     username = require_user(username)
-    db = load_db(username)
-    db["cases"] = [c for c in db.get("cases", []) if c.get("id") != case_id]
-    save_db(username, db)
+    with CASE_DB_LOCK:
+        db = load_db(username)
+        db["cases"] = [c for c in db.get("cases", []) if c.get("id") != case_id]
+        save_db(username, db)
 
 
     sidebar_dropdown, sidebar_md, selected_case_id = sync_sidebar(username, status_filter, keyword, None)
@@ -2179,6 +2194,20 @@ def delete_case(username, case_id, status_filter, keyword):
 
 
 
+STAGE2_COPY_KEYS = ("chief_complaint", "admission_purpose", "history_text", "outpatient_notes", "emergency_notes", "consult_notes", "timeline_text", "labs", "treatment_records")
+
+
+def remember_synced_stage2(c):
+    """Values known to match Stage 1 can be updated on its next generation."""
+    s1, s2 = c["admission"]["stage1"], c["admission"]["stage2"]
+    tracked = s2.setdefault("stage1_copy_values", {})
+    for key in STAGE2_COPY_KEYS:
+        source = s1.get("timeline_output" if key == "timeline_text" else key, "") or ""
+        shown = s2.get(key, "") or ""
+        if source == shown:
+            tracked[key] = shown
+
+
 def save_workspace(
     username,
     case_id,
@@ -2188,6 +2217,7 @@ def save_workspace(
     discharge_weekly, discharge_events, discharge_date_box, discharge_out,
     or_history, or_meds, or_surgery, or_extra, or_out,
     handoff_problem, handoff_assessment, handoff_plan, handoff_out,
+    *, only_if_changed=False,
 ):
     case = require_case(username, case_id)
 
@@ -2257,10 +2287,46 @@ def save_workspace(
                 "plan": handoff_plan,
                 "output": handoff_out,
             }),
+            remember_synced_stage2(c),
         ),
+        skip_unchanged=only_if_changed,
     )
 
     return patient_summary_md(updated), f"Workspace saved: {updated['mrn']} / {updated['name']}"
+
+def workspace_auto_save(username, case_id, expected_summary, previous_receipt, *values):
+    # Never write the rendered case summary from an asynchronous idle response:
+    # user could have switched cases before the response reached the browser.
+    with CASE_DB_LOCK:
+        current = require_case(username, case_id)
+        expected_summary = expected_summary if isinstance(expected_summary, str) else ""
+        receipt = {}
+        try:
+            receipt = json.loads(previous_receipt or "{}")
+        except (TypeError, ValueError):
+            pass
+        if not isinstance(receipt, dict):
+            receipt = {}
+        case_line = f"- **Case ID:** {case_id}"
+        summary_hash = hashlib.sha256(expected_summary.strip().encode("utf-8")).hexdigest()
+        if case_line not in expected_summary.splitlines():
+            return previous_receipt, "自動儲存略過：目前 Case 已變更，請手動儲存。"
+        # Markdown text may normalize whitespace at its ends. Equality includes
+        # the revision comment, so any newer server mutation invalidates it.
+        current_summary = patient_summary_md(current)
+        same_revision = expected_summary.strip() == current_summary.strip()
+        chained = (receipt.get("case_id") == case_id and receipt.get("base_hash") == summary_hash
+                   and bool(current.get("workspace_revision"))
+                   and receipt.get("revision") == current.get("workspace_revision"))
+        if not (same_revision or chained):
+            return previous_receipt, "自動儲存未執行：伺服器已有較新版本。請核對並手動儲存。"
+        old_revision = current.get("workspace_revision")
+        save_workspace(username, case_id, *values, only_if_changed=True)
+        after = require_case(username, case_id)
+        result = json.dumps({"case_id": case_id, "base_hash": summary_hash, "revision": after.get("workspace_revision", "")})
+        return result, ("自動儲存完成｜" + now_taiwan().strftime("%H:%M:%S")
+                        if after.get("workspace_revision") != old_revision else "目前內容已儲存，無需重複儲存。")
+
 
 def format_er_chief(raw):
     # Only the verified chief complaint, not the whole ER record, is sent to the configured API.
@@ -2414,6 +2480,7 @@ def apply_his_records(username, case_id, raw_payload, *visible_fields):
                 else:
                     skipped.append("diagnosis (無可確認出院或門診診斷，請人工核對)")
         if applied:
+            remember_synced_stage2(c)
             c.setdefault("his_import_log", []).append({"time": now_iso(), "source": "HIS Connector", "fields": applied[:]})
             c["his_import_log"] = c["his_import_log"][-50:]
     updated = update_case(username, case_id, mutate)
@@ -3366,19 +3433,35 @@ def stage2_suggestions(history, checklist, current_history="", current_pe="", cu
     )
 
 
-def stage1_auto_copy(stage1_values, previous_stage1, current_stage2, checklist, current_history, current_pe):
-    keys = ("chief_complaint", "admission_purpose", "history_text", "outpatient_notes", "emergency_notes", "consult_notes", "timeline_text", "labs", "treatment_records")
+def stage1_auto_copy(stage1_values, previous_stage1, current_stage2, checklist, current_history, current_pe, copied_before=None):
+    copied_before = copied_before or {}
     copied = {}
-    for key, new, current in zip(keys, stage1_values, current_stage2):
+    tracked = {}
+    for key, new, current in zip(STAGE2_COPY_KEYS, stage1_values, current_stage2):
         old = previous_stage1.get("timeline_output" if key == "timeline_text" else key, "") or ""
-        # If Stage 2 was manually edited (e.g. new labs), do not erase it on regeneration.
-        copied[key] = new if not (current or "").strip() or current == old or current == new else current
-    copied["additional_history"] = current_history if (current_history or "").strip() else make_pending_checklist(checklist, "Case-specific Questions")
-    copied["pe_findings"] = current_pe if (current_pe or "").strip() else make_pending_checklist(checklist, "Focused PE Checklist")
-    return copied
+        # A saved Stage 1 value may change before generation (idle Save);
+        # remember the last automatic Stage 2 copy independently.
+        if not (current or "").strip() or current == new or current == old or (key in copied_before and current == copied_before[key]):
+            copied[key] = new
+            tracked[key] = new
+        else:
+            copied[key] = current
+            if key in copied_before:
+                tracked[key] = copied_before[key]
+    # Unanswered copied prompts can be regenerated. Actual clinician answers
+    # and free-text findings are never silently overwritten.
+    for key, current, title in (("additional_history", current_history, "Case-specific Questions"),
+                                ("pe_findings", current_pe, "Focused PE Checklist")):
+        if not confirmed_checklist_text(current):
+            copied[key] = make_pending_checklist(checklist, title)
+        else:
+            copied[key] = current
+    return copied, tracked
 
 
-def admission_stage1(username, case_id, chief_complaint, admission_purpose, history_text, outpatient_notes, emergency_notes, consult_notes, labs, treatment_records, current_dx, *stage2_visible):
+def admission_stage1(username, case_id, chief_complaint, admission_purpose, history_text, outpatient_notes, emergency_notes, consult_notes, labs, treatment_records, current_dx,
+                     chief2, purpose2, history2, outpatient2, emergency2, consult2, timeline2, labs2, treatment2, additional2, pe2):
+    stage2_visible = (chief2, purpose2, history2, outpatient2, emergency2, consult2, timeline2, labs2, treatment2, additional2, pe2)
     case = require_case(username, case_id)
     timeline_source = build_timeline_source_text(history_text, outpatient_notes, emergency_notes, consult_notes, treatment_records=treatment_records)
     user_input = f"""
@@ -3443,11 +3526,12 @@ Labs / imaging:
         # Save proposed result separately for provenance/review even if not applied.
         s2["diagnosis_suggestion"] = proposed_dx
         s2["diagnosis"] = diagnosis
-        if len(stage2_visible) == 11:
-            current = stage2_visible[:9]
-            values = (chief_complaint, admission_purpose, history_text, outpatient_notes, emergency_notes, consult_notes, timeline_output, labs, treatment_records)
-            copied.update(stage1_auto_copy(values, c["admission"]["stage1"], current, checklist_output, stage2_visible[9], stage2_visible[10]))
-            s2.update(copied)
+        current = stage2_visible[:9]
+        values = (chief_complaint, admission_purpose, history_text, outpatient_notes, emergency_notes, consult_notes, timeline_output, labs, treatment_records)
+        result, tracked = stage1_auto_copy(values, c["admission"]["stage1"], current, checklist_output, stage2_visible[9], stage2_visible[10], s2.get("stage1_copy_values"))
+        copied.update(result)
+        s2.update(copied)
+        s2["stage1_copy_values"] = tracked
         c["admission"]["stage1"].update(
             {
                 "chief_complaint": chief_complaint,
@@ -3465,7 +3549,7 @@ Labs / imaging:
         )
     updated = update_case(username, case_id, save_stage1)
     base = (timeline_output, checklist_output, patient_summary_md(updated), diagnosis)
-    return (*base, *copied.values()) if len(stage2_visible) == 11 else base
+    return (*base, *(copied[key] for key in (*STAGE2_COPY_KEYS, "additional_history", "pe_findings")))
 
 
 def repeat_tentative_diagnosis(result, active, underlying):
@@ -3947,6 +4031,8 @@ RETRIEVAL_GROUPS = (
     ("檢查 LAB", "exam", ("Lab", "Imaging", "EKG", "Pathology", "Endoscopy", "Others")),
 )
 RETRIEVAL_CSS = """
+/* Hidden local event trigger, no additional public API or client-side patient storage. */
+#clinical-idle-save-trigger {position:absolute!important;width:1px!important;height:1px!important;min-width:0!important;min-height:0!important;overflow:hidden!important;clip-path:inset(50%);padding:0!important;margin:0!important;border:0!important;}
 /* The DOM transport stays mounted for the authorized Connector; not a user-facing JSON form. */
 #his-bridge-transport:not(.clinical-bridge-visible) {position:absolute !important; width:1px !important; height:1px !important; min-width:0 !important; min-height:0 !important; overflow:hidden !important; clip-path:inset(50%); padding:0 !important; margin:0 !important; border:0 !important;}
 #his-workspace-retrieval-monitor {padding:14px 16px; border:1px solid var(--border-color-primary,#94a3b8); border-radius:10px; background:var(--block-background-fill,transparent);}
@@ -4097,6 +4183,80 @@ def copy_textbox_options():
     if "show_copy_button" in parameters: return {"show_copy_button": True}
     return {}
 
+IDLE_AUTOSAVE_JS = r"""() => {
+    window.__clinicalIdleSave?.dispose?.();
+    const root=document.querySelector('gradio-app');
+    const find=id=>document.getElementById(id)||root?.shadowRoot?.getElementById(id);
+    const IDLE=180000;
+    let dirty=false, timer=null, last=0, editSeq=0, saving=false, manualSeq=null, bound='';
+    const caseId=()=>{
+      const panel=find('clinical-workspace-panel'), summary=find('his-current-case');
+      if(!panel||panel.hidden||getComputedStyle(panel).display==='none')return '';
+      if(!summary)return null; // workspace sub-tab temporarily not mounted
+      for(const li of summary.querySelectorAll('li')){
+        const label=li.querySelector('strong');
+        if(label?.textContent.trim()==='Case ID:'){
+          const id=li.textContent.trim().slice(label.textContent.length).trim();
+          return /^[0-9a-f-]{36}$/i.test(id)?id:'';
+        }
+      }
+      return summary.textContent.includes('No case selected')?'':null;
+    };
+    const status=()=>find('clinical-autosave-hint');
+    const say=t=>{const el=status();if(el)el.textContent=t;};
+    const cancel=()=>{clearTimeout(timer);timer=null;};
+    function checkIdentity(){
+      const id=caseId();
+      if(id===null)return bound;
+      if(id!==bound){cancel();dirty=false;bound=id;editSeq++;saving=false;manualSeq=null;say(id?'有變更時，閒置 3 分鐘自動儲存。':'');}
+      return id;
+    }
+    function schedule(){
+      cancel();
+      if(!dirty||saving||!bound)return;
+      timer=setTimeout(fire,Math.max(0,IDLE-(Date.now()-last)));
+    }
+    function fire(){
+      timer=null;
+      if(!checkIdentity()||!dirty||saving)return;
+      if(Date.now()-last<IDLE){schedule();return;}
+      // Do not repeatedly retry an uncertain or rejected write.
+      const host=find('clinical-idle-save-trigger');
+      const button=host?.matches('button')?host:host?.querySelector('button');
+      if(!button||button.disabled||button.getAttribute('aria-disabled')==='true'){say('自動儲存暫未執行，請手動儲存。');dirty=false;return;}
+      saving=true;dirty=false;say('正在自動儲存…');button.click();
+    }
+    function activity(e){
+      if(!e.isTrusted)return;
+      if(!checkIdentity())return;
+      const path=e.composedPath?.()||[e.target];
+      const has=selector=>path.some(x=>x instanceof Element&&x.matches(selector));
+      if((['input','change'].includes(e.type)&&has('.clinical-autosave-field'))||
+         (e.type==='click'&&has('.clinical-autosave-action'))){
+        dirty=true;editSeq++;
+      }
+      if(e.type==='click'&&has('#clinical-manual-save')){
+        manualSeq=editSeq;
+      }
+      if(dirty){last=Date.now();schedule();say('有尚未儲存的變更，閒置 3 分鐘後自動儲存。');}
+    }
+    const types=['pointerdown','pointermove','click','keydown','input','change','wheel','touchstart'];
+    for(const type of types)document.addEventListener(type,activity,{capture:true,passive:true});
+    // Shadow DOM events are composed for normal typing/clicks. A mutation observer
+    // only watches case identity; it does not send network requests.
+    const observer=new MutationObserver(()=>checkIdentity());
+    observer.observe(root?.shadowRoot||document.documentElement,{subtree:true,childList:true,characterData:true,attributes:true,attributeFilter:['hidden','style']});
+    const resume=()=>{if(checkIdentity()&&dirty&&!saving){if(Date.now()-last>=IDLE)fire();else schedule();}};
+    document.addEventListener('visibilitychange',resume);
+    window.__clinicalIdleSave={
+      done(){saving=false;if(dirty){schedule();}else say('已完成本次自動儲存嘗試，詳見狀態。');},
+      manualDone(){if(manualSeq===editSeq){dirty=false;cancel();say('已手動儲存。');}manualSeq=null;},
+      dispose(){cancel();observer.disconnect();for(const type of types)document.removeEventListener(type,activity,true);document.removeEventListener('visibilitychange',resume);}
+    };
+    checkIdentity();
+    return [];
+}"""
+
 ADMISSION_SECTION_JS = r"""(text, name) => {
     const headers = [["Chief Complaint", "Chief complaint:"], ["Patient History", "病史(Patient History)"], ["Review of Systems", "系統性回顧(Review of Systems)"], ["Physical Examination", "身體診察(Physical Examination)"], ["Imaging Report", "影像報告(Imaging Report)"], ["Tentative Diagnosis", "臆斷(Tentative Diagnosis)"], ["Medical Needs and Care Plan", "醫療需求與治療計畫(Medical Needs and Care Plan)"]];
     const lines = String(text || '').split(/\r?\n/);
@@ -4152,8 +4312,10 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
             register_status = gr.Markdown("")
 
     with gr.Column(visible=False, elem_id="clinical-workspace-panel") as app_panel:
-        gr.Markdown("# Clinical AI Workspace v9.7.9", elem_id="clinical-workspace-top")
+        gr.Markdown("# Clinical AI Workspace v9.7.10", elem_id="clinical-workspace-top")
         retrieval_bridge = gr.HTML(retrieval_marker(None))
+        autosave_receipt = gr.Textbox(value="", visible=False, interactive=False)
+        autosave_btn = gr.Button("Idle Save", elem_id="clinical-idle-save-trigger")
 
         with gr.Tabs():
             with gr.Tab("Workspace 工作區"):
@@ -4198,13 +4360,15 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
                             restore_case_btn = gr.Button("Restore to Active")
                             delete_case_btn = gr.Button("Delete Case", variant="stop")
                         with gr.Row():
-                            save_workspace_btn = gr.Button("💾 Save Workspace")
+                            save_workspace_btn = gr.Button("💾 Save Workspace", elem_id="clinical-manual-save")
                             reload_workspace_btn = gr.Button("🔄 Reload Workspace")
                         case_status_message = gr.Markdown("", elem_id="his-case-status")
+                        gr.HTML('<div id="clinical-autosave-hint" role="status">有變更時，閒置 3 分鐘自動儲存。</div>')
+                        autosave_status = gr.Markdown("", elem_id="clinical-autosave-status")
                         import_records_btn = gr.Button("Refresh Medical Records / 重新擷取病歷", elem_id="his-import-records")
-                        gr.HTML("<div id='his-refresh-client-status' role='status'>重新擷取目前 Active Case；確認後獨立儲存，不覆蓋已編輯的病歷。</div>")
+                        gr.HTML("<div id='his-refresh-client-status' role='status'>背景重新擷取目前 Active Case；完整結果獨立儲存，不覆蓋已編輯的病歷。</div>")
                         his_import_status = gr.Markdown("Portal Import Status：等待 Portal Connector。" if HIS_RECORD_IMPORT_ENABLED else "Portal Import Status：病歷匯入未啟用（須院方核准）。", elem_id="his-record-status")
-                        gr.HTML('<span id="his-v05-approval" data-treatment="1" data-refresh="1" data-auto-admission="1" data-enabled="' + ("1" if HIS_RECORD_IMPORT_ENABLED else "0") + '"></span>')
+                        gr.HTML('<span id="his-v05-approval" data-treatment="1" data-refresh="1" data-auto-admission="1" data-auto-refresh="1" data-enabled="' + ("1" if HIS_RECORD_IMPORT_ENABLED else "0") + '"></span>')
                         gr.HTML("""<section id="his-workspace-retrieval-monitor" data-version="1">
                             <strong>Portal 擷取進度 / Retrieval Progress</strong>
                             <p id="his-monitor-status" role="status" aria-live="polite">等待 Connector 連線或開始擷取。</p>
@@ -4215,7 +4379,7 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
                             <p id="his-monitor-import" role="status"></p>
                             <button type="button" id="his-monitor-preview" disabled>開啟 Connector Preview</button>
                             <button type="button" id="his-monitor-debug" aria-expanded="false">進階除錯</button>
-                            <p>新建 Case 擷取完整且核對通過後自動匯入；有錯誤或需核對時可開啟 Preview。重新擷取仍須確認；進度與錯誤僅於本機同步。</p>
+                            <p>新建 Case 擷取完整且核對通過後自動匯入；有錯誤或需核對時可開啟 Preview。完整重新擷取會背景獨立儲存；有缺漏時再開啟 Preview 核對。進度與錯誤僅於本機同步。</p>
                         </section>""")
                         with gr.Column(elem_id="his-bridge-transport"):
                             gr.Markdown("**進階除錯：** 此區供 Connector 傳輸及例外排查；只有在 Preview 已完成核對、目標 Case 正確且已確認未送出時，才可手動 Apply。若匯入結果不明，請先核對 Workspace，不要重複送出。")
@@ -4227,102 +4391,102 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
                             with gr.Tab("Admission Copilot"):
                                 gr.Markdown("## Stage 1: Interview Guide")
                                 with gr.Row():
-                                    chief1 = gr.Textbox(label="Chief Complaint", elem_id="his-stage1-chief")
-                                    purpose1 = gr.Textbox(label="Admission Purpose", elem_id="his-stage1-purpose")
-                                history1 = gr.Textbox(label="Known History / Previous Admission Records（上次住院/過去資料，中英皆可）", lines=10, elem_id="his-stage1-history")
-                                outpatient1 = gr.Textbox(label="Outpatient Notes / OPD Record（門診紀錄：請含日期與門診醫師）", lines=6, elem_id="his-stage1-opd")
-                                emergency1 = gr.Textbox(label="Emergency Notes / ER Record（急診紀錄）", lines=6, elem_id="his-stage1-er")
-                                consult1 = gr.Textbox(label="Consultation Notes / Consult Record（照會紀錄：請含時間與科別）", lines=6, elem_id="his-stage1-consult")
-                                labs1 = gr.Textbox(label="Labs / Imaging (brief)", lines=5, elem_id="his-stage1-labs")
-                                treatment1 = gr.Textbox(label="Surgical / Treatment Records（手術／導管／化療／放療）", lines=6, elem_id="his-stage1-treatment")
+                                    chief1 = gr.Textbox(label="Chief Complaint", elem_id="his-stage1-chief", elem_classes=["clinical-autosave-field"])
+                                    purpose1 = gr.Textbox(label="Admission Purpose", elem_id="his-stage1-purpose", elem_classes=["clinical-autosave-field"])
+                                history1 = gr.Textbox(label="Known History / Previous Admission Records（上次住院/過去資料，中英皆可）", lines=10, elem_id="his-stage1-history", elem_classes=["clinical-autosave-field"])
+                                outpatient1 = gr.Textbox(label="Outpatient Notes / OPD Record（門診紀錄：請含日期與門診醫師）", lines=6, elem_id="his-stage1-opd", elem_classes=["clinical-autosave-field"])
+                                emergency1 = gr.Textbox(label="Emergency Notes / ER Record（急診紀錄）", lines=6, elem_id="his-stage1-er", elem_classes=["clinical-autosave-field"])
+                                consult1 = gr.Textbox(label="Consultation Notes / Consult Record（照會紀錄：請含時間與科別）", lines=6, elem_id="his-stage1-consult", elem_classes=["clinical-autosave-field"])
+                                labs1 = gr.Textbox(label="Labs / Imaging (brief)", lines=5, elem_id="his-stage1-labs", elem_classes=["clinical-autosave-field"])
+                                treatment1 = gr.Textbox(label="Surgical / Treatment Records（手術／導管／化療／放療）", lines=6, elem_id="his-stage1-treatment", elem_classes=["clinical-autosave-field"])
 
                                 with gr.Row():
-                                    btn1 = gr.Button("Generate Interview Guide")
-                                    btn1_clear = gr.Button("Clear")
+                                    btn1 = gr.Button("Generate Interview Guide", elem_classes=["clinical-autosave-action"])
+                                    btn1_clear = gr.Button("Clear", elem_classes=["clinical-autosave-action"])
 
                                 with gr.Row():
-                                    timeline1 = gr.Textbox(label="Current History Timeline", lines=18, elem_id="his-stage1-timeline")
-                                    output1 = gr.Textbox(label="Admission Checklist", lines=18)
+                                    timeline1 = gr.Textbox(label="Current History Timeline", lines=18, elem_id="his-stage1-timeline", elem_classes=["clinical-autosave-field"])
+                                    output1 = gr.Textbox(label="Admission Checklist", lines=18, elem_classes=["clinical-autosave-field"])
 
                                 gr.Markdown("## Stage 2: Final Admission Note")
                                 with gr.Accordion("Stage 1 Inputs / 原始病歷與檢驗（展開可修改）", open=False):
                                     with gr.Row():
-                                        chief2 = gr.Textbox(label="Chief Complaint", elem_id="his-stage2-chief")
-                                        purpose2 = gr.Textbox(label="Admission Purpose", elem_id="his-stage2-purpose")
-                                    history2 = gr.Textbox(label="Known History / Previous Admission Records（上次住院/過去資料）", lines=10, elem_id="his-stage2-history")
-                                    outpatient2 = gr.Textbox(label="Outpatient Notes / OPD Record（門診紀錄：請含日期與門診醫師）", lines=6, elem_id="his-stage2-opd")
-                                    emergency2 = gr.Textbox(label="Emergency Notes / ER Record（急診紀錄）", lines=6, elem_id="his-stage2-er")
-                                    consult2 = gr.Textbox(label="Consultation Notes / Consult Record（照會紀錄：請含時間與科別）", lines=6, elem_id="his-stage2-consult")
-                                    timeline2 = gr.Textbox(label="Current History Timeline", lines=6, elem_id="his-stage2-timeline")
-                                    labs2 = gr.Textbox(label="Labs / Imaging", lines=5, elem_id="his-stage2-labs")
-                                    treatment2 = gr.Textbox(label="Surgical / Treatment Records（手術／導管／化療／放療）", lines=6, elem_id="his-stage2-treatment")
-                                gr.Markdown("按 Copy Stage 1 Inputs to Stage 2 後帶入的追問及 PE 項目：請於每行 Answer: 後補上已確認的結果，或直接改寫成確認後的病史／PE。空白 Answer 不會作為病歷事實。")
-                                add_hist = gr.Textbox(label="Additional History Obtained", lines=5, elem_id="his-stage2-additional")
-                                pe2 = gr.Textbox(label="Physical Examination Findings（本次入院 PE）", lines=5, elem_id="his-stage2-pe")
-                                extra2 = gr.Textbox(label="額外病史", lines=5, elem_id="his-stage2-extra")
-                                admission_date2 = gr.Textbox(label="Admission Date（入院日期，建議 YYYY/MM/DD）", lines=2, elem_id="his-stage2-admission-date")
-                                diagnosis2 = gr.Textbox(label="Diagnosis [Active][Underlying]", lines=8, elem_id="his-stage2-diagnosis")
+                                        chief2 = gr.Textbox(label="Chief Complaint", elem_id="his-stage2-chief", elem_classes=["clinical-autosave-field"])
+                                        purpose2 = gr.Textbox(label="Admission Purpose", elem_id="his-stage2-purpose", elem_classes=["clinical-autosave-field"])
+                                    history2 = gr.Textbox(label="Known History / Previous Admission Records（上次住院/過去資料）", lines=10, elem_id="his-stage2-history", elem_classes=["clinical-autosave-field"])
+                                    outpatient2 = gr.Textbox(label="Outpatient Notes / OPD Record（門診紀錄：請含日期與門診醫師）", lines=6, elem_id="his-stage2-opd", elem_classes=["clinical-autosave-field"])
+                                    emergency2 = gr.Textbox(label="Emergency Notes / ER Record（急診紀錄）", lines=6, elem_id="his-stage2-er", elem_classes=["clinical-autosave-field"])
+                                    consult2 = gr.Textbox(label="Consultation Notes / Consult Record（照會紀錄：請含時間與科別）", lines=6, elem_id="his-stage2-consult", elem_classes=["clinical-autosave-field"])
+                                    timeline2 = gr.Textbox(label="Current History Timeline", lines=6, elem_id="his-stage2-timeline", elem_classes=["clinical-autosave-field"])
+                                    labs2 = gr.Textbox(label="Labs / Imaging", lines=5, elem_id="his-stage2-labs", elem_classes=["clinical-autosave-field"])
+                                    treatment2 = gr.Textbox(label="Surgical / Treatment Records（手術／導管／化療／放療）", lines=6, elem_id="his-stage2-treatment", elem_classes=["clinical-autosave-field"])
+                                gr.Markdown("Stage 1 Generate 完成後會自動帶入 Stage 2；保留手動 Copy 按鈕。追問及 PE 項目：請於每行 Answer: 後補上已確認的結果，或直接改寫成確認後的病史／PE。空白 Answer 不會作為病歷事實。")
+                                add_hist = gr.Textbox(label="Additional History Obtained", lines=5, elem_id="his-stage2-additional", elem_classes=["clinical-autosave-field"])
+                                pe2 = gr.Textbox(label="Physical Examination Findings（本次入院 PE）", lines=5, elem_id="his-stage2-pe", elem_classes=["clinical-autosave-field"])
+                                extra2 = gr.Textbox(label="額外病史", lines=5, elem_id="his-stage2-extra", elem_classes=["clinical-autosave-field"])
+                                admission_date2 = gr.Textbox(label="Admission Date（入院日期，建議 YYYY/MM/DD）", lines=2, elem_id="his-stage2-admission-date", elem_classes=["clinical-autosave-field"])
+                                diagnosis2 = gr.Textbox(label="Diagnosis [Active][Underlying]", lines=8, elem_id="his-stage2-diagnosis", elem_classes=["clinical-autosave-field"])
                                 gr.Markdown("Stage 1 會整合出院及門診診斷，並補充有病歷依據的重要用藥與歷次手術／化放療等治療。已人工編輯或舊版無來源標記的診斷不覆蓋。如要重新分類，請清空 Diagnosis、Save Workspace，再 Generate Stage 1。請人工核對 Active／Underlyings。")
 
                                 with gr.Row():
-                                    btn_copy_to_stage2 = gr.Button("Copy Stage 1 Inputs to Stage 2")
-                                    btn2 = gr.Button("Generate Final Admission Note")
-                                    btn2_clear = gr.Button("Clear")
+                                    btn_copy_to_stage2 = gr.Button("Copy Stage 1 Inputs to Stage 2", elem_classes=["clinical-autosave-action"])
+                                    btn2 = gr.Button("Generate Final Admission Note", elem_classes=["clinical-autosave-action"])
+                                    btn2_clear = gr.Button("Clear", elem_classes=["clinical-autosave-action"])
 
                                 gr.Markdown("⚠️ 病歷正文不再插入核對標記。未提供的病史、ROS、PE 預設文字僅為可編輯範本，並非已確認的臨床事實；請在複製前依實際問診及檢查修正。影像區的預設正常 CXR 及 unknown (病人自述 日期) 為待人工核對的編輯範本，非實際報告或已完成問診；請修改或刪除後再複製至正式病歷。")
-                                output2 = gr.Textbox(label="Final Admission Note（可編輯）", lines=30, **copy_textbox_options())
+                                output2 = gr.Textbox(label="Final Admission Note（可編輯）", lines=30, **copy_textbox_options(), elem_classes=["clinical-autosave-field"])
                                 with gr.Accordion("分段複製 / Copy by section", open=False):
                                     admission_copy_section = gr.Dropdown(choices=list(SECTION_HEADERS), value="Patient History", label="區段")
                                     admission_copy_text = gr.Textbox(label="區段文字（從目前完整草稿同步，請先核對）", lines=12, interactive=False, **copy_textbox_options())
 
                             with gr.Tab("交班摘要"):
-                                handoff_problem = gr.Textbox(label="Problem", lines=6)
-                                handoff_assessment = gr.Textbox(label="Assessment", lines=6)
-                                handoff_plan = gr.Textbox(label="Plan", lines=6)
+                                handoff_problem = gr.Textbox(label="Problem", lines=6, elem_classes=["clinical-autosave-field"])
+                                handoff_assessment = gr.Textbox(label="Assessment", lines=6, elem_classes=["clinical-autosave-field"])
+                                handoff_plan = gr.Textbox(label="Plan", lines=6, elem_classes=["clinical-autosave-field"])
 
                                 with gr.Row():
-                                    handoff_btn = gr.Button("Generate Handoff Summary")
-                                    handoff_clear = gr.Button("Clear")
+                                    handoff_btn = gr.Button("Generate Handoff Summary", elem_classes=["clinical-autosave-action"])
+                                    handoff_clear = gr.Button("Clear", elem_classes=["clinical-autosave-action"])
 
-                                handoff_out = gr.Textbox(label="交班摘要 Handoff Summary", lines=24)
+                                handoff_out = gr.Textbox(label="交班摘要 Handoff Summary", lines=24, elem_classes=["clinical-autosave-field"])
 
                             with gr.Tab("Weekly Summary"):
-                                weekly_week_range = gr.Textbox(label="本週時間範圍 / Week Date Range（建議填寫，例如 2026/04/08-2026/04/14）", lines=2)
-                                weekly_assessment = gr.Textbox(label="Assessment（本週病情評估 / clinical course / treatment response）", lines=8)
-                                weekly_lab = gr.Textbox(label="Lab（本週重要 lab / 趨勢）", lines=8)
-                                weekly_exam = gr.Textbox(label="檢查結果（影像 / pathology / procedure / consult result）", lines=8)
-                                weekly_prev = gr.Textbox(label="Previous weekly summary（保留；會被整合並適當精簡）", lines=10)
+                                weekly_week_range = gr.Textbox(label="本週時間範圍 / Week Date Range（建議填寫，例如 2026/04/08-2026/04/14）", lines=2, elem_classes=["clinical-autosave-field"])
+                                weekly_assessment = gr.Textbox(label="Assessment（本週病情評估 / clinical course / treatment response）", lines=8, elem_classes=["clinical-autosave-field"])
+                                weekly_lab = gr.Textbox(label="Lab（本週重要 lab / 趨勢）", lines=8, elem_classes=["clinical-autosave-field"])
+                                weekly_exam = gr.Textbox(label="檢查結果（影像 / pathology / procedure / consult result）", lines=8, elem_classes=["clinical-autosave-field"])
+                                weekly_prev = gr.Textbox(label="Previous weekly summary（保留；會被整合並適當精簡）", lines=10, elem_classes=["clinical-autosave-field"])
 
                                 with gr.Row():
-                                    weekly_btn = gr.Button("Generate Weekly Summary")
-                                    weekly_clear = gr.Button("Clear")
+                                    weekly_btn = gr.Button("Generate Weekly Summary", elem_classes=["clinical-autosave-action"])
+                                    weekly_clear = gr.Button("Clear", elem_classes=["clinical-autosave-action"])
 
-                                weekly_out = gr.Textbox(label="Cumulative Weekly Summary", lines=25)
+                                weekly_out = gr.Textbox(label="Cumulative Weekly Summary", lines=25, elem_classes=["clinical-autosave-field"])
 
                             with gr.Tab("Discharge Note"):
-                                discharge_weekly = gr.Textbox(label="All weekly summaries (optional)", lines=15)
-                                discharge_events = gr.Textbox(label="Final week events & timeline", lines=10)
-                                discharge_date_box = gr.Textbox(label="Discharge Date（YYYY/MM/DD）", lines=1)
+                                discharge_weekly = gr.Textbox(label="All weekly summaries (optional)", lines=15, elem_classes=["clinical-autosave-field"])
+                                discharge_events = gr.Textbox(label="Final week events & timeline", lines=10, elem_classes=["clinical-autosave-field"])
+                                discharge_date_box = gr.Textbox(label="Discharge Date（YYYY/MM/DD）", lines=1, elem_classes=["clinical-autosave-field"])
 
                                 with gr.Row():
-                                    discharge_copy = gr.Button("Copy Weekly Output Here")
-                                    discharge_btn = gr.Button("Generate Course and Treatment")
-                                    discharge_clear = gr.Button("Clear")
+                                    discharge_copy = gr.Button("Copy Weekly Output Here", elem_classes=["clinical-autosave-action"])
+                                    discharge_btn = gr.Button("Generate Course and Treatment", elem_classes=["clinical-autosave-action"])
+                                    discharge_clear = gr.Button("Clear", elem_classes=["clinical-autosave-action"])
 
-                                discharge_out = gr.Textbox(label="Course and Treatment", lines=20)
+                                discharge_out = gr.Textbox(label="Course and Treatment", lines=20, elem_classes=["clinical-autosave-field"])
 
                             with gr.Tab("OR Briefing"):
-                                or_history = gr.Textbox(label="Brief History（病史）", lines=6)
-                                or_meds = gr.Textbox(label="Current Medications（用藥）", lines=5)
-                                or_surgery = gr.Textbox(label="Planned Surgery（手術名稱）", lines=3)
-                                or_extra = gr.Textbox(label="Additional Info（labs / image 可選）", lines=5)
+                                or_history = gr.Textbox(label="Brief History（病史）", lines=6, elem_classes=["clinical-autosave-field"])
+                                or_meds = gr.Textbox(label="Current Medications（用藥）", lines=5, elem_classes=["clinical-autosave-field"])
+                                or_surgery = gr.Textbox(label="Planned Surgery（手術名稱）", lines=3, elem_classes=["clinical-autosave-field"])
+                                or_extra = gr.Textbox(label="Additional Info（labs / image 可選）", lines=5, elem_classes=["clinical-autosave-field"])
 
                                 with gr.Row():
-                                    or_copy_history = gr.Button("Copy Admission History Here")
-                                    or_btn = gr.Button("Generate OR Briefing")
-                                    or_clear = gr.Button("Clear")
+                                    or_copy_history = gr.Button("Copy Admission History Here", elem_classes=["clinical-autosave-action"])
+                                    or_btn = gr.Button("Generate OR Briefing", elem_classes=["clinical-autosave-action"])
+                                    or_clear = gr.Button("Clear", elem_classes=["clinical-autosave-action"])
 
-                                or_out = gr.Textbox(label="OR Briefing", lines=30)
+                                or_out = gr.Textbox(label="OR Briefing", lines=30, elem_classes=["clinical-autosave-field"])
 
             with gr.Tab("⚙ 設定 Settings"):
                 gr.Markdown("## Portal 病歷擷取設定\n各帳號獨立儲存；設定在下次匯入時生效。已儲存的 Case 不受影響。\n急診照會沿用最新一次急診有照會醫囑時才擷取的規則；急診關閉時一併關閉。\n本版不簡化或摘要病歷內容。")
@@ -4379,6 +4543,7 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
     )
     demo.load(fn=None, inputs=None, outputs=None, js=SESSION_COUNTDOWN_JS, queue=False)
     demo.load(fn=None, inputs=None, outputs=None, js=BACK_TO_TOP_JS, queue=False)
+    demo.load(fn=None, inputs=None, outputs=None, js=IDLE_AUTOSAVE_JS, queue=False)
     session_timer.tick(check_session_timer, inputs=[browser_session, user_state, session_status], outputs=[session_status, session_timer], queue=False, show_progress="hidden")
     renew_btn.click(renew_login, inputs=[browser_session, user_state], outputs=[session_status], queue=False)
     logout_btn.click(
@@ -4465,7 +4630,7 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
     )
     create_event.success(fn=None, inputs=None, outputs=None, js="""() => { window.dispatchEvent(new CustomEvent('clinical-his-case-created')); }""", queue=False)
     import_his_btn.click(fn=None, inputs=None, outputs=None, js="""() => { const el = document.getElementById('his-connector-client-status'); if(el) el.textContent = '已發出查詢要求，需安裝相容 Connector。'; window.dispatchEvent(new CustomEvent('clinical-his-import-patient')); }""", queue=False)
-    import_records_btn.click(fn=None, inputs=None, outputs=None, js="""() => { const el=document.getElementById('his-refresh-client-status'); if(el) el.textContent='未收到 Connector 操作；請確認已更新至 V0.8.3 並重新整理頁面。'; window.dispatchEvent(new CustomEvent('clinical-his-import-records')); }""", queue=False)
+    import_records_btn.click(fn=None, inputs=None, outputs=None, js="""() => { const el=document.getElementById('his-refresh-client-status'); if(el) el.textContent='未收到 Connector 操作；請確認已更新至 V0.8.4 並重新整理頁面。'; window.dispatchEvent(new CustomEvent('clinical-his-import-records')); }""", queue=False)
 
     his_apply_btn.click(
         guarded(apply_his_records, workspace=True),
@@ -4510,7 +4675,7 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
         ],
     )
 
-    save_workspace_btn.click(
+    manual_save_event = save_workspace_btn.click(
         guarded(save_workspace, workspace=True),
         inputs=[browser_session, user_state, workspace_user_state, selected_case_id,
             chief1, purpose1, history1, outpatient1, emergency1, consult1, labs1, treatment1, timeline1, output1,
@@ -4522,6 +4687,21 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
         ],
         outputs=[case_summary, case_status_message, session_status],
     )
+    manual_save_event.success(fn=None, inputs=None, outputs=None, js="() => { window.__clinicalIdleSave?.manualDone(); return []; }", queue=False)
+    autosave_event = autosave_btn.click(
+        guarded(workspace_auto_save, workspace=True),
+        inputs=[browser_session, user_state, workspace_user_state, selected_case_id, case_summary, autosave_receipt,
+            chief1, purpose1, history1, outpatient1, emergency1, consult1, labs1, treatment1, timeline1, output1,
+            chief2, purpose2, history2, outpatient2, emergency2, consult2, timeline2, labs2, treatment2, add_hist, pe2, extra2, admission_date2, diagnosis2, output2,
+            weekly_week_range, weekly_assessment, weekly_lab, weekly_exam, weekly_prev, weekly_out,
+            discharge_weekly, discharge_events, discharge_date_box, discharge_out,
+            or_history, or_meds, or_surgery, or_extra, or_out,
+            handoff_problem, handoff_assessment, handoff_plan, handoff_out,
+        ],
+        outputs=[autosave_receipt, autosave_status, session_status],
+        show_progress="hidden",
+    )
+    autosave_event.then(fn=None, inputs=None, outputs=None, js="() => { window.__clinicalIdleSave?.done(); return []; }", queue=False)
     reload_workspace_btn.click(
         guarded(load_selected_case, workspace=True),
         inputs=[browser_session, user_state, workspace_user_state, selected_case_id],
