@@ -4321,10 +4321,13 @@ RETRIEVAL_CSS = """
 #his-workspace-retrieval-monitor [hidden] {display:none !important;}
 .clinical-date,.clinical-date-actions button {position:relative;display:inline-flex;align-items:center;gap:10px;padding:8px 12px;border:1px solid #64748b;border-radius:6px;color:inherit;background:transparent;cursor:pointer;font-variant-numeric:tabular-nums;}
 .clinical-date:focus-within {outline:2px solid #0d9488;}
-.clinical-date input[type=date] {position:absolute;inset:0;width:100%;height:100%;opacity:0;cursor:pointer;}
-.clinical-date input::-webkit-calendar-picker-indicator {position:absolute;inset:0;width:100%;height:100%;cursor:pointer;margin:0;padding:0;}
+.clinical-date input[type=date],.clinical-date-actions input[type=date] {width:24px;min-width:24px;height:24px;padding:0;border:0;background:transparent;color-scheme:light dark;cursor:pointer;}
+.clinical-date input::-webkit-datetime-edit,.clinical-date-actions input::-webkit-datetime-edit {display:none;}
+.clinical-date input::-webkit-calendar-picker-indicator,.clinical-date-actions input::-webkit-calendar-picker-indicator {width:18px;height:18px;cursor:pointer;margin:auto;opacity:1;}
 .clinical-date-actions {display:flex;position:relative;gap:8px;padding:4px;flex-wrap:wrap;}
-.clinical-date-actions input[type=date] {position:absolute;bottom:0;left:0;width:1px;height:1px;opacity:0;pointer-events:none;}
+.clinical-date-actions span {position:relative;display:inline-flex;}
+.clinical-date-actions button {padding-right:40px;}
+.clinical-date-actions input[type=date] {position:absolute;top:50%;right:8px;transform:translateY(-50%);pointer-events:none;}
 #his-workspace-retrieval-monitor progress {width:100%; height:12px; accent-color:#2e7491; margin:10px 0;}
 #his-workspace-retrieval-monitor p {margin:6px 0;}
 #his-workspace-retrieval-monitor ul {margin:6px 0 10px; padding-left:24px;}
@@ -4564,6 +4567,7 @@ DATE_CONTROLS_JS = r"""() => {
         const input=find(id), label=find(id+'-display');
         if(!input||!label)continue;
         const value=slash(input.value)||'YYYY/MM/DD';
+        label.onclick=()=>input.showPicker?input.showPicker():input.focus();
         if(label.textContent!==value)label.textContent=value;
       }
     };
@@ -4576,7 +4580,7 @@ DATE_CONTROLS_JS = r"""() => {
         bar.className='clinical-date-actions';
         labels.forEach((label,i)=>{
           const button=document.createElement('button'),picker=document.createElement('input');
-          button.type='button';button.textContent='▣ 選擇'+label;
+          button.type='button';button.textContent='選擇'+label;
           picker.type='date';picker.tabIndex=-1;picker.setAttribute('aria-label',label);
           const parts=()=>field.value.trim().split(/\s*(?:~|～|至|–|—|-(?=\d{4}[/-]))\s*/);
           button.onclick=()=>{
@@ -4599,7 +4603,8 @@ DATE_CONTROLS_JS = r"""() => {
             field.dispatchEvent(new Event('input',{bubbles:true}));
             field.dispatchEvent(new Event('change',{bubbles:true}));
           };
-          bar.append(button,picker);
+          const pair=document.createElement('span');
+          pair.append(button,picker);bar.append(pair);
         });
         host.append(bar);
       }
@@ -4733,7 +4738,7 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
             register_status = gr.Markdown("")
 
     with gr.Column(visible=False, elem_id="clinical-workspace-panel") as app_panel:
-        gr.Markdown("# Clinical AI Workspace v9.7.21", elem_id="clinical-workspace-top")
+        gr.Markdown("# Clinical AI Workspace v9.7.22", elem_id="clinical-workspace-top")
         retrieval_bridge = gr.HTML(retrieval_marker(None))
         autosave_receipt = gr.Textbox(value="", visible=False, interactive=False)
         autosave_btn = gr.Button("Idle Save", elem_id="clinical-idle-save-trigger")
@@ -4882,7 +4887,7 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
                                 gr.Markdown("### Progress Note – 診療醫令擷取")
                                 gr.HTML('''<div id="his-progress-orders-panel">
                                   <label for="his-progress-orders-date">預計日 / Planned date</label><br>
-                                  <span class="clinical-date"><span id="his-progress-orders-date-display">YYYY/MM/DD</span> ▣<input id="his-progress-orders-date" type="date"></span>
+                                  <span class="clinical-date"><span id="his-progress-orders-date-display">YYYY/MM/DD</span><input id="his-progress-orders-date" type="date"></span>
                                   <button id="his-progress-orders-fetch" type="button" style="margin-left:8px;padding:9px 16px;border-radius:6px;background:#4f46e5;color:white;font-weight:600">擷取診療醫令 / Fetch orders</button>
                                   <p id="his-progress-orders-status" role="status" aria-live="polite">請載入 Case 後擷取當日醫令（1 天）。依 Portal 原始醫令區塊顯示（不限定抽血或影像）；不代表報告或完成執行；需 Connector V0.8.15。</p>
                                   <label>Examination orders I / 檢查醫令 I</label>
@@ -4893,7 +4898,7 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
                                   <h3>報告核對 / Reports</h3>
                                   <p>先擷取病程日的醫令。填入回查起日可逐日補查本次住院尚未讀取的醫令，天數越多越久。留空只核對已讀日期。已讀醫令會持續複查，切換病例或重整後清除。報告不存入病例、不送 AI。</p>
                                   <label for="his-report-from">回查起日（選填）</label>
-                                  <span class="clinical-date"><span id="his-report-from-display">YYYY/MM/DD</span> ▣<input type="date" id="his-report-from"></span>
+                                  <span class="clinical-date"><span id="his-report-from-display">YYYY/MM/DD</span><input type="date" id="his-report-from"></span>
                                   <button type="button" id="his-report-fetch" style="padding:9px 16px;background:#036b67;color:white;border-radius:6px">讀取「報」與核對醫令</button>
                                   <button type="button" id="his-report-clear">停止並清除待查清單</button>
                                   <p id="his-report-status" role="status">尚未查詢｜需 Connector V0.8.15</p>
