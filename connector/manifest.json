@@ -1,0 +1,23 @@
+{
+  "manifest_version": 3,
+  "name": "Clinical AI Connector (Local Test)",
+  "version": "0.8.13",
+  "description": "門急住、最新急診照會、檢查及手術／治療紀錄核對後匯入 Workspace。",
+  "permissions": [
+    "activeTab",
+    "scripting",
+    "storage",
+    "offscreen"
+  ],
+  "optional_host_permissions": [
+    "https://*/*",
+    "http://*/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "Clinical AI Connector v0.8.13",
+    "default_popup": "popup.html"
+  }
+}

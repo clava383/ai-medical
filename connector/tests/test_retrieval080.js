@@ -1,0 +1,17 @@
+const assert=require('node:assert/strict'),vm=require('node:vm'),fs=require('node:fs'),path=require('node:path');
+const s={Date,Intl,chrome:{tabs:{onRemoved:{addListener(){}}}}};vm.createContext(s);vm.runInContext(fs.readFileSync(path.join(__dirname,'../timeline-background.js'),'utf8'),s);
+const defaults=vm.runInContext('({...RETRIEVAL_DEFAULTS080})',s),now=new Date('2026-08-31T16:20:00+08:00');
+assert(s.validRetrieval080(defaults));assert(!s.validRetrieval080({...defaults,ER:'0'}));assert(!s.validRetrieval080({...defaults,extra:'OFF'}));
+let b=s.retrievalBounds080(defaults,now);assert.equal(b.lower.Admission,'2026-02-28');assert.equal(b.lower.Lab,'2026-02-28');assert.equal(b.view,'1Y');assert.equal(b.today,'2026-08-31');
+assert.equal(s.retrievalBounds080(defaults,new Date('2026-08-30T17:00:00Z')).today,'2026-08-31');
+const prefs={...defaults,ER:'OFF',OPD:'1W',Lab:'2W',Surgery:'4Y',Catheterization:'OFF',Oncology:'1M',Imaging:'3M',EKG:'OFF',Endoscopy:'2Y',Others:'OFF'};b=s.retrievalBounds080(prefs,now);
+assert.equal(b.view,'4Y');assert.equal(b.lower.OPD,'2026-08-24');assert.equal(b.lower.Lab,'2026-08-17');assert.equal(b.lower.Surgery,'2022-08-31');assert.equal(b.lower.Endoscopy,'2024-08-31');assert.equal(b.lower.Oncology,'2026-07-31');assert.equal(b.lower.ER,null);
+const rows=[['Admission',null,'2026-03-01'],['OPD',null,'2026-08-24'],['ER',null,'2026-08-31'],['Lab',null,'2026-08-31'],['Imaging',null,'2026-05-31'],['PDF','Imaging','2026-05-31'],['PDF','EKG',''],['PDF','Endoscopy','2024-08-31'],['PDF','Others','2026-08-31'],['Treatment','Surgery','2022-08-31'],['Treatment','Catheterization','2026-08-31'],['Treatment','Oncology','2026-07-30'],['Pathology',null,'2026-01-01']];
+const events=rows.map(([type,category],i)=>({type,category,eventToken:'t'+i}));const hints=rows.map((r,i)=>({token:'t'+i,date:r[2]}));const plan=s.planTimelineReads(events,hints,b);
+assert.deepEqual(Array.from(plan.queue,x=>x.index),[0,1,3,4,5,7,9,12]);
+assert(s.inRange({type:'Admission',admit:'2025-01-01',discharge:'2026-03-01'},b));assert(!s.inRange({type:'OPD',date:'2026-08-23'},b));
+assert(s.inExamRange({type:'Culture',date:'2026-08-17'},b));assert(s.inExamRange({type:'Lab',date:'2026-08-17'},b));assert(!s.inExamRange({type:'Culture',date:'2026-08-16'},b));
+assert(!s.inExamRange({type:'PDF',category:'EKG',date:''},b));assert(s.inExamRange({type:'PDF',category:'Imaging',date:''},b));assert(!s.inExamRange({type:'PDF',category:'Imaging',date:'2026-05-30'},b));assert(!s.inExamRange({type:'Treatment',category:'Oncology',date:'2026-08-31x'},b));
+assert.equal(s.inspectERConsultOrders([],false).status,'no_er');
+const allOff=Object.fromEntries(Object.keys(defaults).map(k=>[k,'OFF']));assert.equal(s.planTimelineReads(events,hints,s.retrievalBounds080(allOff,now)).queue.length,0);
+console.log('PASS V0.8: twelve categories, strict validation, Taipei date, month/week boundaries, 4Y, OFF before reads including undated, combined LAB/Culture, split PDFs/treatment, ER off');

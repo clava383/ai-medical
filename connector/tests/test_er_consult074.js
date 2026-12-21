@@ -1,0 +1,16 @@
+const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm'),path=require('node:path');
+const root=path.resolve(__dirname,'..'),read=n=>fs.readFileSync(path.join(root,n),'utf8');
+const sb=vm.createContext({chrome:{tabs:{onRemoved:{addListener(){}}}}});vm.runInContext(read('timeline-background.js'),sb);
+const er=(date,order,time)=>({type:'ER',date,sections:[...(order===null?[]:[{label:'Physician orders',text:order}]),...(time?[{label:'Patient movement',text:`${date.replaceAll('-','/')} ${time} 來診`}]:[])]});
+const inspect=sb.inspectERConsultOrders;
+assert.equal(inspect([]).status,'no_er');
+assert.equal(inspect([er('2026-12-01','NPO, 照會 外科部(緊急照會)')]).status,'candidate');
+assert.equal(inspect([er('2026-12-01','照會: 神經部')]).status,'candidate');
+assert.equal(inspect([er('2026-12-01','照會: 神經部'),er('2026-12-02','NPO')]).status,'no_order');
+assert.equal(inspect([er('2026-12-01','Monitor, 取消照會 神經部')]).status,'no_order');
+assert.equal(inspect([er('2026-12-01','NPO'),er('2026-12-02',null)]).code,'er_consult_orders_missing');
+assert.equal(inspect([er('2026-12-01','照會 神經部')],true).code,'er_consult_incomplete');
+assert.equal(inspect([er('2026-12-01','照會 神經部'),er('2026-12-01','NPO')]).code,'er_consult_visit_time');
+assert.equal(inspect([er('2026-12-01','照會 神經部','08:00'),er('2026-12-01','NPO','09:00')]).status,'no_order');
+assert.equal(inspect([er('2026-12-01','NPO','08:00'),er('2026-12-01','照會 神經部','09:00')]).time,'09:00:00');
+const triage=er('2026-12-01','照會 神經部','09:05');triage.sections.push({label:'Patient movement',text:'2026/12/01 09:02 檢傷'});assert.equal(inspect([triage]).triageTime,'09:02:00');assert.equal(inspect([triage]).time,'09:05:00');console.log('PASS latest-only ER order scan and independent triage timestamp');

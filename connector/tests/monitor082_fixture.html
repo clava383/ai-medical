@@ -1,0 +1,37 @@
+<!doctype html><html><head><title>Clinical AI Workspace</title><style>
+/* The DOM transport stays mounted for the authorized Connector; not a user-facing JSON form. */
+#his-bridge-transport:not(.clinical-bridge-visible) {position:absolute !important; width:1px !important; height:1px !important; min-width:0 !important; min-height:0 !important; overflow:hidden !important; clip-path:inset(50%); padding:0 !important; margin:0 !important; border:0 !important;}
+#his-workspace-retrieval-monitor {padding:14px 16px; border:1px solid var(--border-color-primary,#94a3b8); border-radius:10px; background:var(--block-background-fill,transparent);}
+#his-workspace-retrieval-monitor [hidden] {display:none !important;}
+#his-workspace-retrieval-monitor progress {width:100%; height:12px; accent-color:#2e7491; margin:10px 0;}
+#his-workspace-retrieval-monitor p {margin:6px 0;}
+#his-workspace-retrieval-monitor ul {margin:6px 0 10px; padding-left:24px;}
+#his-workspace-retrieval-monitor details {margin:8px 0;}
+#his-workspace-retrieval-monitor summary {cursor:pointer; font-weight:600;}
+#his-workspace-retrieval-monitor button {padding:6px 12px; margin:5px 8px 0 0; border:1px solid var(--border-color-primary,#94a3b8); border-radius:6px; cursor:pointer;}
+#his-workspace-retrieval-monitor button:disabled {opacity:.5;cursor:default;}
+#his-monitor-issues {color:var(--body-text-color,#374151); border-left:3px solid #d97706; padding-left:10px;}
+.retrieval-axis {display:flex; justify-content:space-between; gap:2px; font-size:0.8rem; margin:0 0 4px; color:var(--body-text-color-subdued);}
+.retrieval-axis span {flex:1; text-align:center; white-space:nowrap;}
+.retrieval-slider input[type=range] {direction:rtl; width:100%;}
+.retrieval-slider input[type=number] {display:none !important;}
+.retrieval-slider .slider-number {display:none !important;}
+.retrieval-slider.encounter input[type=range] {accent-color:#d97706;}
+.retrieval-slider.treatment input[type=range] {accent-color:#059669;}
+.retrieval-slider.exam input[type=range] {accent-color:#2563eb;}
+.retrieval-group {font-weight:700; font-size:1.15rem; padding:6px 0;}
+.retrieval-group.encounter {color:#d97706;}
+.retrieval-group.treatment {color:#059669;}
+.retrieval-group.exam {color:#2563eb;}
+</style></head><body><span id="his-v05-approval" data-enabled="1" data-refresh="1"></span><div id="his-current-case"><ul><li><strong>病歷號 MRN:</strong> 0000001</li><li><strong>Case ID:</strong> 11111111-1111-1111-1111-111111111111</li><li><strong>Status:</strong> Active</li></ul></div><section id="his-workspace-retrieval-monitor" data-version="1">
+                            <strong>Portal 擷取進度 / Retrieval Progress</strong>
+                            <p id="his-monitor-status" role="status" aria-live="polite">等待 Connector 連線或開始擷取。</p>
+                            <progress id="his-monitor-progress" max="1" value="0" aria-label="病歷擷取進度"></progress>
+                            <p id="his-monitor-counts"></p>
+                            <details id="his-monitor-statbox" hidden><summary>擷取統計與篩選明細</summary><ul id="his-monitor-stats"></ul></details>
+                            <details id="his-monitor-issues" hidden><summary id="his-monitor-issue-title">未擷取／錯誤紀錄</summary><ul id="his-monitor-errors"></ul></details>
+                            <p id="his-monitor-import" role="status"></p>
+                            <button type="button" id="his-monitor-preview" disabled>開啟 Connector Preview</button>
+                            <button type="button" id="his-monitor-debug" aria-expanded="false">進階除錯</button>
+                            <p>完整病歷仍須在 Connector Preview 核對確認後匯入；進度與錯誤僅於本機同步。</p>
+                        </section><div id="his-bridge-transport"><div id="his-import-payload"><textarea></textarea></div><div id="his-record-status">Waiting</div><button id="his-apply-records">Apply imported records</button></div></body></html>

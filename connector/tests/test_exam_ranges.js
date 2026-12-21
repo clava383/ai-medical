@@ -1,0 +1,7 @@
+const assert=require('node:assert/strict'),vm=require('node:vm'),fs=require('node:fs'),path=require('node:path');
+const sandbox={Date,chrome:{tabs:{onRemoved:{addListener(){}}}}};vm.createContext(sandbox);for(const f of ['timeline-background.js','record-map.js'])vm.runInContext(fs.readFileSync(path.join(__dirname,'..',f),'utf8'),sandbox);
+assert.equal(sandbox.examinationMonth(new Date(2026,2,31)),'2026-02-28');
+const bounds={month:'2026-11-11',half:'2026-06-11',year:'2025-12-11',today:'2026-12-11'};
+for(const [type,cutoff,old] of [['Lab','2026-11-11','2026-11-10'],['Culture','2026-06-11','2026-06-10'],['Imaging','2026-06-11','2026-06-10'],['Pathology','2025-12-11','2025-12-10']]){assert(sandbox.inExamRange({type,date:cutoff},bounds));assert(!sandbox.inExamRange({type,date:old},bounds));assert(!sandbox.inExamRange({type,date:'2026-12-12'},bounds));}
+const a={type:'Lab',date:'2026-12-01',key:'mock-specimen-a',sections:[{label:'Lab',text:'mock'}]},b={...a,key:'mock-specimen-b'},c={...a,key:''};assert.equal(sandbox.summarizeExams([a,a,b,c,c]).length,4);
+const mapped=sandbox.mapRecords([a,{type:'Culture',date:'2026-12-01',sections:[{label:'Culture',text:'mock'}]},{type:'OPD',date:'2026-12-01',sections:[{label:'Mock',text:'old workflow'}]}]);assert.deepEqual(Object.keys(mapped.records),['outpatient_notes']);console.log('PASS calendar-month boundaries, exact verified-key dedup, preserve distinct/unknown samples, old clinical-only mapping unchanged');

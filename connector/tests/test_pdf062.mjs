@@ -1,0 +1,22 @@
+import assert from 'node:assert/strict';
+import {validatePDFText,parsePDF} from '../pdf-parser.mjs';
+globalThis.chrome={runtime:{getURL:s=>'extension://mock/'+s}};
+const mrn='0000001',text='ID:0000001\n2026/12/03 22:39:26\nMock ECG\nUnconfirmed';
+assert.equal(validatePDFText(text,mrn,'電').date,'2026-12-03');
+assert.equal(validatePDFText('病歷號：0000001\n檢查日期：2026/12/04\nMock US',mrn,'超').date,'2026-12-04');
+assert.equal(validatePDFText(text,'0000002','電').code,'timeline_patient_mismatch');
+assert.equal(validatePDFText('2026/12/03 22:39:26',mrn,'電').date,'2026-12-03');
+assert.equal(validatePDFText(text+'\n2026/12/04 12:00',mrn,'電').date,'');
+assert.equal(validatePDFText('MRN:0000001\n檢查日期：2026/02/30',mrn,'超').date,'');
+let read=0,destroyed=0;const engine=flags=>({PermissionFlag:{COPY:16},getDocument:()=>({promise:Promise.resolve({numPages:1,getPermissions:async()=>flags,getPage:async()=>({getTextContent:async()=>{read++;return {items:text.split('\n').map(str=>({str,hasEOL:true}))};}})}),destroy:async()=>{destroyed++;}})});
+assert.equal((await parsePDF(engine([4]),'JVBERi0=',mrn,'電')).code,'pdf_permission');assert.equal(read,0);assert.equal(destroyed,1);
+assert.equal((await parsePDF(engine(new Set([16])),'JVBERi0=',mrn,'電')).date,'2026-12-03');assert.equal(read,1);assert.equal(destroyed,2);
+assert.equal((await parsePDF(null,'JVBERi0=',mrn,'電')).code,'pdf_engine_missing');
+assert.deepEqual(validatePDFText('Mock undated report',mrn,'超'),{ok:true,date:'',title:'超｜超音波檢查（PDF）',text:'Mock undated report'});
+assert.equal(validatePDFText(' ',mrn,'電').code,'pdf_text_empty');
+assert.equal(validatePDFText('x'.repeat(100001),mrn,'電').code,'pdf_text_limit');
+const visited=[];const sized=(numPages,flags=null)=>({PermissionFlag:{COPY:16},getDocument:()=>({promise:Promise.resolve({numPages,getPermissions:async()=>flags,getPage:async n=>{visited.push(n);return {getTextContent:async()=>({items:[{str:`Page ${n}`,hasEOL:true}]})};}}),destroy:async()=>{}})});
+for(const count of [1,5,30,31,100]){visited.length=0;const r=await parsePDF(sized(count),'JVBERi0=',mrn,'電');assert.equal(r.ok,true);assert.equal(r.totalPages,count);assert.equal(r.pagesRead,count>30?5:count);assert.deepEqual(visited,Array.from({length:r.pagesRead},(_,i)=>i+1));assert(!r.text.includes('Page '+(r.pagesRead+1)+'\n'));}
+visited.length=0;assert.equal((await parsePDF(sized(31,[4]),'JVBERi0=',mrn,'電')).code,'pdf_permission');assert.deepEqual(visited,[]);
+assert.equal((await parsePDF(sized(31),Buffer.alloc(8*1024*1024+1).toString('base64'),mrn,'電')).code,'pdf_byte_limit');
+console.log('PASS PDF mock engine: 1/5/30 pages complete; 31/100 pages first five only; permission and size limits retained');

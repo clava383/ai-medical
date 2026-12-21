@@ -1,0 +1,10 @@
+<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Clinical AI Connector</title><link rel="stylesheet" href="popup.css"></head><body>
+<h1>Clinical AI Connector <small>v0.8.13</small></h1>
+<p><strong>急診照會整合版（亦保留獨立測試）：</strong>從病房作業、Portal 首頁（醫療系統 → 急診系統 → 急診醫療）或急診醫療頁開始，輸入下方病歷號，再按獨立測試。不開時間軸。</p><p>日常使用：在 v9.6.6 網站輸入 MRN，按 Import from Portal；最新急診有照會醫囑才自動查詢。下方為備用操作及設定。</p>
+<form id="lookup"><label for="mrn">病歷號 MRN</label><input id="mrn" type="text" inputmode="numeric" autocomplete="off" maxlength="32" required><button id="run" type="submit">查詢 Portal 並填入 Create Case</button></form>
+<button id="er-test" type="button">只擷取最新急診照會（獨立測試）</button>
+<button id="demo" type="button" class="secondary">虛構資料填表測試（F）</button>
+<p id="status" role="status" aria-live="polite">等待操作。</p>
+<details id="setup"><summary>首次設定／網站權限</summary><p class="note">每個瀏覽器設定一次。僅登記院方核准的 Portal 與 Workspace 網址。真實資料只能填入院方核准的目的網站；未核准時僅使用虛構測試資料。</p>
+<button id="his" type="button" class="secondary">登記目前分頁為 Portal</button><button id="workspace" type="button" class="secondary">登記目前分頁為已核准 Workspace</button><button id="er-permission" type="button" class="secondary">授權病房／Portal 首頁／急診（急診照會）</button><p id="sites" class="note"></p><button id="repair" type="button" class="secondary">重新連線 Workspace（保留設定）</button><button id="reset" type="button" class="secondary">清除網站設定與授權</button></details>
+<footer>保持 Portal 和 Workspace 各一個分頁，已登入，使用 Workspace v9.7.13。先填入四格、建立 Case；按「擷取病歷」才開始背景擷取。不呼叫 AI API；完整且核對通過後匯入並儲存，即送至已核准的 Workspace。</footer><script src="popup.js"></script></body></html>

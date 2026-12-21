@@ -1,0 +1,20 @@
+const $=id=>document.getElementById(id);
+let tab, poll;
+const messages={invalid:'病歷號請輸入數字，保留前導零。',header:'找不到病人表格。',not_found:'沒有完全相符的病歷號。',ambiguous:'相同病歷號的基本資料不一致。',restricted:'偵測到明確限制查閱或基本資料不可讀，已停止；請依院方授權流程確認。',incomplete:'基本資料不完整。',controls:'找不到 Portal 查詢元件。',timeout:'查詢結果載入逾時。',origin:'分頁網址已改變，停止。',access:'無法存取分頁，請確認授權及登入。',busy:'已有查詢正在執行。',destination:'請在已登記的 Workspace 分頁操作。',form:'找不到四個可編輯欄位。請確認已部署 v9.6.1。',nonempty:'表單已有其他資料，請清空 Name、Age 及不同的 MRN 後重試。',sex:'Sex 單選按鈕無法驗證，請核對表單。',verify:'填入驗證失敗，請清空表單後重試。',setup:'請先登記兩個網站。',his_tab:'找不到唯一的 Portal 查詢頁。請保留一個已登入的 Portal 查詢分頁。',his_return_ward:'無法從 Portal／急診返回病房作業。請手動返回病房作業後重試。',browser:'瀏覽器不支援文件識別。'};
+function status(s,error=false){$('status').textContent=s;$('status').dataset.error=String(error);}
+function busy(v){for(const id of ['run','demo','his','workspace','reset','repair','mrn','er-permission','er-test'])$(id).disabled=v;}
+const send=(type,extra={})=>chrome.runtime.sendMessage({type,...extra});
+async function settings(){const r=await send('config:get');$('sites').textContent=`Portal：${r.config?.his?.origin||'未登記'}\nWorkspace：${r.config?.workspace?.origin||'未登記'}`;if(!r.config?.his||!r.config?.workspace)$('setup').open=true;}
+async function refresh(){clearTimeout(poll);try{const r=await send('job:status',{tabId:tab.id});if(r.status==='running'){busy(true);status('正在查詢並填表，請勿切換病人或修改表單…');poll=setTimeout(refresh,500);}else if(r.status==='done'){busy(false);status(r.result?.ok?'已填入 MRN / Name / Age / Sex，請在 Workspace 核對。未建立 Case。':(messages[r.result?.code]||'操作失敗。'),!r.result?.ok);}else busy(false);}catch{busy(false);status(messages.access,true);}}
+async function start(demo){if(!tab)return;const mrn=$('mrn').value.normalize('NFKC').trim();if(!demo&&!/^\d{1,32}$/.test(mrn))return status(messages.invalid,true);busy(true);try{const r=await send('job:start',{tabId:tab.id,mrn,demo});if(!r.ok){busy(false);return status(messages[r.code]||'操作失敗。',true);}await refresh();}catch{busy(false);status(messages.access,true);}}
+$('lookup').addEventListener('submit',e=>{e.preventDefault();void start(false);});$('demo').onclick=()=>start(true);
+async function register(role){if(!tab?.url)return status(messages.access,true);let url;try{url=new URL(tab.url);}catch{return status(messages.access,true);}if(!['https:','http:'].includes(url.protocol))return status('請使用 HTTPS 或 HTTP 網頁。',true);if(role==='workspace'&&url.protocol!=='https:'&&!['localhost','127.0.0.1'].includes(url.hostname))return status('Workspace 必須使用 HTTPS（本機測試除外）。',true);
+ const pattern=`${url.protocol}//${url.hostname}/*`;
+ try{const granted=await chrome.permissions.request({origins:[pattern]});if(!granted)return status('未授權。',true);const r=await send('config:set',{role,tabId:tab.id});if(!r.ok)return status(messages[r.code]||'無法登記網站。',true);await settings();status('網站已登記。');}catch{status(messages.access,true);}}
+$('repair').onclick=async()=>{try{const r=await send('config:repair');status(r.ok?'已重新連線。請重新整理 Workspace。':(messages[r.code]||'重新連線失敗。'),!r.ok);}catch{status(messages.access,true);}};
+$('his').onclick=()=>register('his');$('workspace').onclick=()=>register('workspace');$('reset').onclick=async()=>{try{await send('config:clear');await settings();status('已清除網站設定。');}catch{status(messages.access,true);}};
+(async()=>{try{[tab]=await chrome.tabs.query({active:true,currentWindow:true});await settings();await refresh();}catch{status(messages.access,true);}})();
+
+$('er-permission').onclick=async()=>{try{const granted=await chrome.permissions.request({origins:['https://ihisaw.ntuh.gov.tw/*','https://portal.ntuh.gov.tw/*','https://ehisaw.ntuh.gov.tw/*']});status(granted?'病房、Portal 首頁及急診系統已授權；可執行自動及獨立急診照會。':'未授權急診系統。其他功能仍可使用。',!granted);}catch{status(messages.access,true);}};
+
+$('er-test').onclick=async()=>{const mrn=$('mrn').value.normalize('NFKC').trim();if(!tab||!/^\d{1,32}$/.test(mrn))return status(messages.invalid,true);busy(true);try{const r=await send('er-test:start',{tabId:tab.id,mrn});status(r.ok?'已啟動獨立測試，完成或失敗後會開啟結果頁。請勿操作急診分頁。':(r.code==='er_test_start_page'?'請先開啟病房作業、Portal 首頁或急診醫療頁。':messages[r.code]||'無法啟動。'),!r.ok);}catch{status(messages.access,true);}finally{busy(false);}};
