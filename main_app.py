@@ -4319,6 +4319,12 @@ RETRIEVAL_CSS = """
 #his-bridge-transport:not(.clinical-bridge-visible) {position:absolute !important; width:1px !important; height:1px !important; min-width:0 !important; min-height:0 !important; overflow:hidden !important; clip-path:inset(50%); padding:0 !important; margin:0 !important; border:0 !important;}
 #his-workspace-retrieval-monitor {padding:14px 16px; border:1px solid var(--border-color-primary,#94a3b8); border-radius:10px; background:var(--block-background-fill,transparent);}
 #his-workspace-retrieval-monitor [hidden] {display:none !important;}
+.clinical-date,.clinical-date-actions button {position:relative;display:inline-flex;align-items:center;gap:10px;padding:8px 12px;border:1px solid #64748b;border-radius:6px;color:inherit;background:transparent;cursor:pointer;font-variant-numeric:tabular-nums;}
+.clinical-date:focus-within {outline:2px solid #0d9488;}
+.clinical-date input[type=date] {position:absolute;inset:0;width:100%;height:100%;opacity:0;cursor:pointer;}
+.clinical-date input::-webkit-calendar-picker-indicator {position:absolute;inset:0;width:100%;height:100%;cursor:pointer;margin:0;padding:0;}
+.clinical-date-actions {display:flex;position:relative;gap:8px;padding:4px;flex-wrap:wrap;}
+.clinical-date-actions input[type=date] {position:absolute;bottom:0;left:0;width:1px;height:1px;opacity:0;pointer-events:none;}
 #his-workspace-retrieval-monitor progress {width:100%; height:12px; accent-color:#2e7491; margin:10px 0;}
 #his-workspace-retrieval-monitor p {margin:6px 0;}
 #his-workspace-retrieval-monitor ul {margin:6px 0 10px; padding-left:24px;}
@@ -4548,6 +4554,66 @@ IDLE_AUTOSAVE_JS = r"""() => {
 
 # Fixed control uses the existing authenticated Gradio Save Workspace callback.
 # It has no storage/API route of its own and never saves on scrolling.
+DATE_CONTROLS_JS = r"""() => {
+    window.__clinicalDates?.disconnect();
+    const root=document.querySelector('gradio-app')?.shadowRoot||document;
+    const find=id=>root.getElementById(id);
+    const slash=s=>s.replaceAll('-','/');
+    const paint=()=>{
+      for(const id of ['his-progress-orders-date','his-report-from']){
+        const input=find(id), label=find(id+'-display');
+        if(!input||!label)continue;
+        const value=slash(input.value)||'YYYY/MM/DD';
+        if(label.textContent!==value)label.textContent=value;
+      }
+    };
+    const bind=()=>{
+      paint();
+      for(const [id,labels] of [['his-stage2-admission-date',['入院日']],['his-discharge-date',['出院日']],['clinical-week-range',['起日','迄日']]]){
+        const host=find(id),field=host?.querySelector('textarea,input[type=text]');
+        if(!field||host.querySelector('.clinical-date-actions'))continue;
+        const bar=document.createElement('div');
+        bar.className='clinical-date-actions';
+        labels.forEach((label,i)=>{
+          const button=document.createElement('button'),picker=document.createElement('input');
+          button.type='button';button.textContent='▣ 選擇'+label;
+          picker.type='date';picker.tabIndex=-1;picker.setAttribute('aria-label',label);
+          const parts=()=>field.value.trim().split(/\s*(?:~|～|至|–|—|-(?=\d{4}[/-]))\s*/);
+          button.onclick=()=>{
+            const value=parts()[i]||'';
+            picker.value=value.replaceAll('/','-').replace(/-(\d)(?=-|$)/g,'-0$1');
+            if(picker.showPicker)picker.showPicker();
+            else {picker.style.cssText='position:static;opacity:1;width:auto;pointer-events:auto';picker.focus();}
+          };
+          picker.onchange=()=>{
+            if(!picker.value||field.disabled||field.readOnly)return;
+            const dates=parts();
+            if(labels.length===2){
+              if(dates.length>2||dates.some(v=>v&&!/^\d{4}[/-]\d{1,2}[/-]\d{1,2}$/.test(v))){
+                field.setCustomValidity('請先核對並清除舊的自由文字，再選擇日期。');
+                field.reportValidity();field.setCustomValidity('');return;
+              }
+              dates[i]=slash(picker.value);
+              field.value=[dates[0]||'',dates[1]||''].join(' ～ ');
+            }else field.value=slash(picker.value);
+            field.dispatchEvent(new Event('input',{bubbles:true}));
+            field.dispatchEvent(new Event('change',{bubbles:true}));
+          };
+          bar.append(button,picker);
+        });
+        host.append(bar);
+      }
+    };
+    const observer=new MutationObserver(bind);
+    observer.observe(root,{subtree:true,childList:true});
+    root.addEventListener('input',paint,true);
+    root.addEventListener('change',paint,true);
+    window.__clinicalDates={disconnect(){
+      observer.disconnect();root.removeEventListener('input',paint,true);root.removeEventListener('change',paint,true);
+    }};
+    bind();
+}"""
+
 WORKSPACE_CONTROLS_JS = r"""() => {
     window.__clinicalFloatingSave?.dispose?.();
     const root=document.querySelector('gradio-app');
@@ -4667,7 +4733,7 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
             register_status = gr.Markdown("")
 
     with gr.Column(visible=False, elem_id="clinical-workspace-panel") as app_panel:
-        gr.Markdown("# Clinical AI Workspace v9.7.20", elem_id="clinical-workspace-top")
+        gr.Markdown("# Clinical AI Workspace v9.7.21", elem_id="clinical-workspace-top")
         retrieval_bridge = gr.HTML(retrieval_marker(None))
         autosave_receipt = gr.Textbox(value="", visible=False, interactive=False)
         autosave_btn = gr.Button("Idle Save", elem_id="clinical-idle-save-trigger")
@@ -4729,7 +4795,7 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
                         gr.HTML('<span id="his-v05-approval" data-treatment="1" data-refresh="1" data-auto-admission="0" data-auto-refresh="1" data-manual-capture="1" data-auto-manual="1" data-discharge="1" data-progress-orders="1" data-progress-vitals="1" data-enabled="' + ("1" if HIS_RECORD_IMPORT_ENABLED else "0") + '"></span>')
                         gr.HTML("""<section id="his-workspace-retrieval-monitor" data-version="1">
                             <strong>Portal 擷取進度 / Retrieval Progress</strong>
-                            <p id="clinical-connector-version" data-minimum="0.8.14" role="status" aria-live="polite">等待 Connector 連線（建議 V0.8.14）</p>
+                            <p id="clinical-connector-version" data-minimum="0.8.15" role="status" aria-live="polite">等待 Connector 連線（建議 V0.8.15）</p>
                             <p id="his-monitor-status" role="status" aria-live="polite">等待 Connector 連線或開始擷取。</p>
                             <progress id="his-monitor-progress" max="1" value="0" aria-label="病歷擷取進度"></progress>
                             <p id="his-monitor-counts"></p>
@@ -4786,7 +4852,7 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
                                 add_hist = gr.Textbox(label="Additional History Obtained", lines=5, elem_id="his-stage2-additional", elem_classes=["clinical-autosave-field"])
                                 pe2 = gr.Textbox(label="Physical Examination Findings（本次入院 PE）", lines=5, elem_id="his-stage2-pe", elem_classes=["clinical-autosave-field"])
                                 extra2 = gr.Textbox(label="額外病史", lines=5, elem_id="his-stage2-extra", elem_classes=["clinical-autosave-field"])
-                                admission_date2 = gr.Textbox(label="Admission Date（入院日期，建議 YYYY/MM/DD）", lines=2, elem_id="his-stage2-admission-date", elem_classes=["clinical-autosave-field"])
+                                admission_date2 = gr.Textbox(label="Admission Date（入院日期 YYYY/MM/DD）", lines=1, elem_id="his-stage2-admission-date", elem_classes=["clinical-autosave-field"])
                                 diagnosis2 = gr.Textbox(label="Diagnosis [Active][Underlying]", lines=8, elem_id="his-stage2-diagnosis", elem_classes=["clinical-autosave-field"])
                                 gr.Markdown("Stage 1 會整合出院及門診診斷，並補充有病歷依據的重要用藥與歷次手術／化放療等治療。已人工編輯或舊版無來源標記的診斷不覆蓋。如要重新分類，請清空 Diagnosis、Save Workspace，再 Generate Stage 1。請人工核對 Active／Underlyings。")
 
@@ -4816,9 +4882,9 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
                                 gr.Markdown("### Progress Note – 診療醫令擷取")
                                 gr.HTML('''<div id="his-progress-orders-panel">
                                   <label for="his-progress-orders-date">預計日 / Planned date</label><br>
-                                  <input id="his-progress-orders-date" type="date" style="padding:8px;border:1px solid #64748b;border-radius:6px;background:transparent;color:inherit;color-scheme:light dark">
+                                  <span class="clinical-date"><span id="his-progress-orders-date-display">YYYY/MM/DD</span> ▣<input id="his-progress-orders-date" type="date"></span>
                                   <button id="his-progress-orders-fetch" type="button" style="margin-left:8px;padding:9px 16px;border-radius:6px;background:#4f46e5;color:white;font-weight:600">擷取診療醫令 / Fetch orders</button>
-                                  <p id="his-progress-orders-status" role="status" aria-live="polite">請載入 Case 後擷取當日醫令（1 天）。依 Portal 原始醫令區塊顯示（不限定抽血或影像）；不代表報告或完成執行；需 Connector V0.8.14。</p>
+                                  <p id="his-progress-orders-status" role="status" aria-live="polite">請載入 Case 後擷取當日醫令（1 天）。依 Portal 原始醫令區塊顯示（不限定抽血或影像）；不代表報告或完成執行；需 Connector V0.8.15。</p>
                                   <label>Examination orders I / 檢查醫令 I</label>
                                   <textarea id="his-progress-orders-lab" readonly rows="10" style="width:100%;resize:vertical;padding:8px;border:1px solid #64748b;border-radius:6px;background:transparent;color:inherit"></textarea>
                                   <label>Examination orders II / 檢查醫令 II</label>
@@ -4826,10 +4892,11 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
                                   <hr>
                                   <h3>報告核對 / Reports</h3>
                                   <p>先擷取病程日的醫令。填入回查起日可逐日補查本次住院尚未讀取的醫令，天數越多越久。留空只核對已讀日期。已讀醫令會持續複查，切換病例或重整後清除。報告不存入病例、不送 AI。</p>
-                                  <label>回查起日（選填） <input type="date" id="his-report-from" style="background:transparent;color:inherit"></label>
+                                  <label for="his-report-from">回查起日（選填）</label>
+                                  <span class="clinical-date"><span id="his-report-from-display">YYYY/MM/DD</span> ▣<input type="date" id="his-report-from"></span>
                                   <button type="button" id="his-report-fetch" style="padding:9px 16px;background:#036b67;color:white;border-radius:6px">讀取「報」與核對醫令</button>
                                   <button type="button" id="his-report-clear">停止並清除待查清單</button>
-                                  <p id="his-report-status" role="status">尚未查詢｜需 Connector V0.8.14</p>
+                                  <p id="his-report-status" role="status">尚未查詢｜需 Connector V0.8.15</p>
                                   <textarea readonly id="his-report-preview" aria-label="報告原文與待核對項目" rows="14" style="width:100%;resize:vertical;background:transparent;color:inherit"></textarea>
                                   <hr style="margin:18px 0">
                                   <button id="his-progress-vitals-fetch" type="button" style="padding:9px 16px;border-radius:6px;background:#4f46e5;color:white;font-weight:600">擷取生命徵象 / Vital signs</button>
@@ -4842,7 +4909,7 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
                                   <textarea id="his-progress-vitals-meds" readonly rows="12" style="width:100%;resize:vertical;padding:8px;border:1px solid #64748b;border-radius:6px;background:transparent;color:inherit"></textarea>
                                 </div>''')
                             with gr.Tab("Weekly Summary"):
-                                weekly_week_range = gr.Textbox(label="本週時間範圍 / Week Date Range（建議填寫，例如 2026/04/08-2026/04/14）", lines=2, elem_classes=["clinical-autosave-field"])
+                                weekly_week_range = gr.Textbox(label="本週時間範圍 / Week Date Range（YYYY/MM/DD ～ YYYY/MM/DD）", lines=1, elem_id="clinical-week-range", elem_classes=["clinical-autosave-field"])
                                 weekly_assessment = gr.Textbox(label="Assessment（本週病情評估 / clinical course / treatment response）", lines=8, elem_classes=["clinical-autosave-field"])
                                 weekly_lab = gr.Textbox(label="Lab（本週重要 lab / 趨勢）", lines=8, elem_classes=["clinical-autosave-field"])
                                 weekly_exam = gr.Textbox(label="檢查結果（影像 / pathology / procedure / consult result）", lines=8, elem_classes=["clinical-autosave-field"])
@@ -4856,7 +4923,7 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
 
                             with gr.Tab("Discharge Note"):
                                 discharge_import_btn = gr.Button("Import latest Progress Note / 自動帶入", elem_id="his-discharge-import", variant="secondary")
-                                gr.HTML('<div id="his-discharge-client-status" role="status" aria-live="polite">由 Portal 最新病程帶入日期及原文（請核對實際出院日期）；需 Connector V0.8.14。</div>')
+                                gr.HTML('<div id="his-discharge-client-status" role="status" aria-live="polite">由 Portal 最新病程帶入日期及原文（請核對實際出院日期）；需 Connector V0.8.15。</div>')
                                 discharge_weekly = gr.Textbox(label="All weekly summaries (optional)", lines=15, elem_classes=["clinical-autosave-field"])
                                 discharge_events = gr.Textbox(label="Final week events & timeline", lines=10, elem_id="his-discharge-events", elem_classes=["clinical-autosave-field"])
                                 discharge_date_box = gr.Textbox(label="Discharge Date（YYYY/MM/DD）", lines=1, elem_id="his-discharge-date", elem_classes=["clinical-autosave-field"])
@@ -4938,6 +5005,7 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
     demo.load(fn=None, inputs=None, outputs=None, js=BACK_TO_TOP_JS, queue=False)
     demo.load(fn=None, inputs=None, outputs=None, js=IDLE_AUTOSAVE_JS, queue=False)
     demo.load(fn=None, inputs=None, outputs=None, js=WORKSPACE_CONTROLS_JS, queue=False)
+    demo.load(fn=None, inputs=None, outputs=None, js=DATE_CONTROLS_JS, queue=False)
     session_timer.tick(soft_callback(check_session_timer, 2), inputs=[browser_session, user_state, session_status], outputs=[session_status, session_timer], queue=False, show_progress="hidden")
     renew_btn.click(soft_callback(renew_login, 1), inputs=[browser_session, user_state], outputs=[session_status], queue=False)
     logout_btn.click(
@@ -5024,7 +5092,7 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
     )
     create_event.success(fn=None, inputs=None, outputs=None, js="""() => { if(document.getElementById('his-case-status')?.textContent.includes('已建立新 case：')) window.dispatchEvent(new CustomEvent('clinical-his-case-created')); }""", queue=False)
     import_his_btn.click(fn=None, inputs=None, outputs=None, js="""() => { const el = document.getElementById('his-connector-client-status'); if(el) el.textContent = '已發出查詢要求，需安裝相容 Connector。'; window.dispatchEvent(new CustomEvent('clinical-his-import-patient')); }""", queue=False)
-    import_records_btn.click(fn=None, inputs=None, outputs=None, js="""() => { const el=document.getElementById('his-refresh-client-status'); if(el) el.textContent='未收到 Connector 操作；請確認已更新至 V0.8.14 並重新整理頁面。'; window.dispatchEvent(new CustomEvent('clinical-his-import-records')); }""", queue=False)
+    import_records_btn.click(fn=None, inputs=None, outputs=None, js="""() => { const el=document.getElementById('his-refresh-client-status'); if(el) el.textContent='未收到 Connector 操作；請確認已更新至 V0.8.15 並重新整理頁面。'; window.dispatchEvent(new CustomEvent('clinical-his-import-records')); }""", queue=False)
 
     his_apply_event = his_apply_btn.click(
         guarded(apply_his_records, workspace=True, soft_fail=20, error_index=17),
@@ -5177,7 +5245,7 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
     )
     weekly_clear.click(lambda: empty_weekly(), outputs=[weekly_week_range, weekly_assessment, weekly_lab, weekly_exam, weekly_prev, weekly_out])
 
-    discharge_import_btn.click(fn=None, inputs=None, outputs=None, js="""() => { const el=document.getElementById('his-discharge-client-status'); if(el) el.textContent='未偵測到支援此功能的 Connector，請更新至 V0.8.14 並重新整理 Workspace。'; return []; }""", queue=False)
+    discharge_import_btn.click(fn=None, inputs=None, outputs=None, js="""() => { const el=document.getElementById('his-discharge-client-status'); if(el) el.textContent='未偵測到支援此功能的 Connector，請更新至 V0.8.15 並重新整理 Workspace。'; return []; }""", queue=False)
     discharge_copy.click(copy_weekly_to_discharge, inputs=[weekly_out], outputs=[discharge_weekly])
     discharge_btn.click(
         guarded(discharge_note, workspace=True, soft_fail=3),
