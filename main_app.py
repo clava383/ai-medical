@@ -26,6 +26,8 @@ SESSIONS_DB_PATH = APP_DATA_DIR / "sessions.json"
 ACTIVITY_LOG_PATH = APP_DATA_DIR / "activity_log.json"
 USER_DATA_DIR = APP_DATA_DIR / "users"
 SESSION_EXPIRE_HOURS = max(1, int(os.environ.get("SESSION_EXPIRE_HOURS", "1")))  # idle hours; Railway Variables may override
+CASE_RETENTION_DAYS = 14
+CASE_SWEEP_SECONDS = 3600
 SESSION_CHECK_SECONDS = max(0, int(os.environ.get("SESSION_CHECK_SECONDS", "60")))
 # Enable actual record import only in an institution-approved environment.
 HIS_RECORD_IMPORT_ENABLED = os.environ.get("HIS_RECORD_IMPORT_ENABLED", "0") == "1"
@@ -224,6 +226,7 @@ def default_case_record(mrn: str, name: str, age: str, sex: str) -> dict:
         "status": "active",
         "created_at": now_iso(),
         "updated_at": now_iso(),
+        "last_opened_at": now_iso(),
         "discharged_at": "",
         "admission": {
             "stage1": {
@@ -795,11 +798,74 @@ def delete_registered_user(current_username: str, target_username: str):
 
 CASE_DB_LOCK = threading.RLock()
 
+def prune_expired_cases(db, now):
+    """Return changed, removed count. Unknown legacy opening history gets a full grace period."""
+    if not isinstance(db, dict) or not isinstance(db.get("cases"), list):
+        raise ValueError("Invalid case database")
+    kept = []
+    changed = False
+    removed = 0
+    for case in db["cases"]:
+        if not isinstance(case, dict) or not case.get("id"):
+            raise ValueError("Invalid case record")
+        try:
+            opened = parse_stored_timestamp(case.get("last_opened_at", ""))
+            # Protect against invalid future metadata rather than delete.
+            if opened > now + timedelta(minutes=5): raise ValueError("future timestamp")
+        except (ValueError, TypeError, OverflowError):
+            case["last_opened_at"] = now.isoformat(timespec="seconds")
+            opened = now
+            changed = True
+        if now - opened > timedelta(days=CASE_RETENTION_DAYS):
+            removed += 1
+            changed = True
+        else:
+            kept.append(case)
+    if removed: db["cases"] = kept
+    return changed, removed
+
+
 def load_db(username: str) -> dict:
-    try:
-        return normalize_metadata_times(json.loads(user_case_db_path(username).read_text(encoding="utf-8")), "cases")
-    except Exception:
-        return {"cases": []}
+    # No destructive fallback to an empty DB after a read/parse failure.
+    with CASE_DB_LOCK:
+        try:
+            path = user_case_db_path(username)
+            db = json.loads(path.read_text(encoding="utf-8"))
+            changed, _ = prune_expired_cases(db, now_taiwan())
+            if changed: save_db(username, db)
+            return normalize_metadata_times(db, "cases")
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            raise gr.Error("Case 資料庫暫時無法讀取，未清除或覆寫原始檔。請稍後重試。") from exc
+
+
+def touch_case_open(username, case_id):
+    # Updating access metadata alone must not invalidate an existing autosave revision.
+    with CASE_DB_LOCK:
+        db = load_db(username)
+        for case in db.get("cases", []):
+            if case["id"] == case_id:
+                case["last_opened_at"] = now_iso()
+                save_db(username, db)
+                return case
+    raise gr.Error("找不到這個 Case；可能已超過 14 天未開啟而自動清除。請重新選擇或建立。")
+
+
+def sweep_case_retention():
+    # One user at a time, using the same lock/atomic writer as normal Case edits.
+    # No patient information in the log, no deletion outside users/*/cases.json.
+    for path in sorted(USER_DATA_DIR.glob("*/cases.json")):
+        if path.is_symlink() or path.parent.is_symlink() or not path.is_file(): continue
+        try:
+            load_db(path.parent.name)
+        except Exception as exc:
+            print("Case retention: skipped one unreadable database", type(exc).__name__)
+
+
+def retention_worker():
+    while True:
+        try: sweep_case_retention()
+        except Exception as exc: print("Case retention sweep failed", type(exc).__name__)
+        threading.Event().wait(CASE_SWEEP_SECONDS)
 
 
 def save_db(username: str, db: dict) -> None:
@@ -831,6 +897,7 @@ def update_case(username: str, case_id: str, mutate_fn, *, skip_unchanged=False)
                 if skip_unchanged and case_copy == case:
                     return case
                 case_copy["updated_at"] = now_iso()
+                case_copy["last_opened_at"] = case_copy["updated_at"]
                 case_copy["workspace_revision"] = uuid.uuid4().hex
                 db["cases"][idx] = case_copy
                 save_db(username, db)
@@ -1337,8 +1404,8 @@ def session_identity(payload):
     return str(payload.get("username") or ""), str(payload.get("session_token") or "")
 
 
-def guarded(fn, workspace=False):
-    def call(payload, current_username, *args):
+def guarded(fn, workspace=False, soft_fail=None, error_index=None):
+    def perform(payload, current_username, *args):
         username, token = session_identity(payload)
         if not username or not token:
             raise gr.Error("瀏覽器登入憑證未傳入。請先保留尚未儲存的內容，再重新整理頁面恢復登入。")
@@ -1356,7 +1423,43 @@ def guarded(fn, workspace=False):
         else:
             result = fn(username, *args)
         values = result if isinstance(result, tuple) else (result,)
-        return (*values, session_notice(payload, username))
+        answer = (*values, session_notice(payload, username))
+        if soft_fail is not None and len(answer) != soft_fail: raise ValueError("callback result shape")
+        return answer
+    def call(payload, current_username, *args):
+        try:
+            return perform(payload, current_username, *args)
+        except Exception as exc:
+            if soft_fail is None: raise
+            if isinstance(exc, gr.Error):
+                message = str(getattr(exc, "message", None) or str(exc))
+            else:
+                # Avoid sending patient data, API keys, exception bodies or tracebacks to UI/logs.
+                print("Workspace callback failed:", fn.__name__, type(exc).__name__)
+                message = "本次操作未確認完成，請檢查輸入或稍後重試；畫面保留，請核對儲存狀態。"
+            if fn.__name__ == "load_selected_case": message += " 本次未切換 Case，請核對目前畫面上的 Case ID／病歷號。"
+            gr.Warning(message)
+            values = [gr.skip() for _ in range(soft_fail)]
+            if error_index is not None: values[error_index] = "未完成：" + message
+            return tuple(values)
+    return call
+
+
+def soft_callback(fn, output_count):
+    def call(*args):
+        try:
+            result = fn(*args)
+            values = result if isinstance(result, tuple) else (result,)
+            if len(values) != output_count: raise ValueError("callback result shape")
+            return result
+        except Exception as exc:
+            if isinstance(exc, gr.Error):
+                message = str(getattr(exc, "message", None) or str(exc))
+            else:
+                print("Workspace callback failed:", fn.__name__, type(exc).__name__)
+                message = "本次操作未完成，請稍後重試。"
+            gr.Warning(message)
+            return tuple(gr.skip() for _ in range(output_count)) if output_count != 1 else gr.skip()
     return call
 
 
@@ -2123,7 +2226,8 @@ def create_case(username, mrn, name, age, sex, status_filter, keyword):
 
 
 def load_selected_case(username, case_id):
-    case = require_case(username, case_id)
+    if not case_id: raise gr.Error("請先從左側選擇一個 Case。")
+    case = touch_case_open(require_user(username), case_id)
     s1 = case["admission"]["stage1"]
     s2 = case["admission"]["stage2"]
     weekly = case["weekly"]
@@ -3226,6 +3330,36 @@ def unchanged_ne_slot(slot, value):
     return False
 
 
+def genital_pe_slot(slot):
+    # The Genitalia template's continuation line is intentionally the final PE slot.
+    try:
+        index = int(slot.split(":", 1)[0])
+        return any(line.strip().startswith(". Genitalia:") for line in PE_LINES[:index+1])
+    except (ValueError, AttributeError):
+        return False
+
+
+def genital_finding(text):
+    return bool(re.search(r"\b(?:genital(?:ia|s)?|inguinal|groin|penis|penile|scrot(?:al|um)|test(?:is|es|icular)|vulv(?:a|ar)|vagin(?:a|al)|labia|perine(?:um|al)|urethral|meatus|foreskin|prepuce)\b|生殖器|陰莖|陰囊|睪丸|外陰|陰道|會陰|尿道口", text, re.I))
+
+
+def pe_unclassified(findings):
+    values = findings.get("other", [])
+    if not isinstance(values, list): values = [values] if isinstance(values, dict) else []
+    values = list(values)
+    for slot, value in findings.items():
+        if genital_pe_slot(slot) and isinstance(value,dict):
+            actual=clean_text(value.get("text"))
+            if actual and not genital_finding(actual) and not routine_normal_pe(actual) and actual.strip(" .").lower() not in ("no abnormal findings","normal","grossly normal"):
+                values.append(value)
+    lines=[]
+    for value in values:
+        text=sourced_finding(value,pe=True)
+        if text and not routine_normal_pe(text) and text not in lines:
+            lines.append(text)
+    return lines
+
+
 def render_pe(findings):
     lines=[]
     for i,line in enumerate(PE_LINES):
@@ -3238,14 +3372,14 @@ def render_pe(findings):
             if isinstance(value,dict):
                 actual = clean_text(value.get('text')).strip(' .').casefold()
                 original = PE_SLOTS[slot].strip(' .').casefold()
+                if genital_pe_slot(slot) and not genital_finding(actual): continue
                 if actual == original or routine_normal_pe(actual) or re.fullmatch(r'(?:unknown|not documented|not assessed|not recorded|not available|n/?a)', actual, re.I): continue
             text=sourced_finding(value, pe=True)
             if text:
-                # Literal marker only on the changed fragment, not on unchanged
-                # template text or the separate objective/plan rendering.
                 parts[j]=part[:len(part)-len(part.lstrip())]+'*** '+text.strip().removeprefix('***').removesuffix('***').strip()+part[len(part.rstrip()):]
         lines.append(''.join(parts))
-    return '\n'.join(lines)
+    other=pe_unclassified(findings)
+    return '\n'.join([*['*** '+text.strip().removeprefix('***').strip() for text in other], *([''] if other else []), *lines])
 
 
 def render_history(data, stays, admission_date, active, underlying):
@@ -3363,9 +3497,10 @@ def routine_normal_pe(text):
     t = re.sub(r'^(?:on|at|upon) admission[, :]\s*', '', t, flags=re.I)
     t = re.sub(r'^(?:admission|current|prior|ER|OPD)\s+', '', t, flags=re.I)
     t = re.sub(r'\s+', ' ', t).strip(' .')
-    normal = r'(?:normal|within normal limits|wnl|unremarkable|stable)'
+    normal = r'(?:grossly normal|normal|within normal limits|wnl|unremarkable|stable)'
     subjects = r'(?:blood pressure|BP|heart rate|HR|pulse(?: rate)?|temperature|body temperature|respiratory rate|RR|oxygen saturation|SpO2|TPR|T/P/R|vital signs|vitals|physical examination|PE|neurological examination|NE|cardiac rhythm|heart rhythm|gait|muscle power|bowel sounds)'
     patterns = [
+        r'grossly normal',
         subjects + r'\s*(?::|=|was|were|is|are|documented as|recorded as|was documented as|was recorded as)?\s*'+normal,
         normal+r'\s+'+subjects,
         r'(?:regular (?:cardiac rhythm|heart rhythm|heartbeats?|heart rate|rate and rhythm)|(?:cardiac rhythm|heart rhythm|heartbeats?)\s*[:=]?\s*(?:was |is )?regular)',
@@ -3506,8 +3641,13 @@ def render_final_admission(data, case, chief, purpose, diagnosis, admission_date
     pe=render_pe(dict_field(data,'pe')); ros=render_ros(dict_field(data,'ros'))
     labs=render_labs(data,admission_date)
     pe_bullets=objective_pe_bullets(data['objective_pe'], admission_date, age)
+    other = objective_pe_bullets(pe_unclassified(dict_field(data,'pe')), admission_date, age)
+    if other and not pe_bullets:
+        pe_bullets = other
+    if not pe_bullets and data.get("objective_pe_normal") is True and "*** " not in pe:
+        pe_bullets = "Grossly normal"
     image_bullets=image_date_only(clinical_bullets(data['objective_image'])) if actual_imaging_reports(data) else ''
-    objective='\n\n'.join(label+'\n'+body for label,body in (('[Physical examination]',pe_bullets),('[Image]',image_bullets),('[Lab]',labs)) if body)
+    objective='\n\n'.join(label+'\n'+body for label,body in (('[PE]',pe_bullets),('[Image]',image_bullets),('[Lab]',labs)) if body)
     plans=dict_field(data,'plans')
     headers=admission_plan_headers(active)
     plan_parts=[]
@@ -3531,11 +3671,12 @@ Return the following keys, even if empty:
 - narrative: string chronological Present illness (no opening demographic line, diagnosis list or closing admission-purpose sentence). Include actual key recent findings with source and known date/time. End chronology on the admission calendar date: omit future OPD follow-ups, appointments, future schedules and planned actions after admission from this narrative, even when they appear in an earlier OPD note or Stage 1 timeline. Retain the clinically relevant historical evaluation and the reason for admission; the future procedure/date belongs in plans. Do not describe routine normal BP, regular rhythm, normal TPR, routine normal PE or unremarkable ER results in narrative unless an explicitly documented negative is essential to the admission reasoning. Do not invent an ER visit or write that ER results are missing. If no actual imaging report is supplied, omit imaging entirely from the narrative; do not say no report or describe an imaging template. Do not reproduce ICD codes or (M)/(S) coding prefixes in diagnosis prose. Use report or image report, never PACS report. If no date/time is available, use prior or the documented source alone; omit date unknown/date not documented wording.
 - history: object, use only keys listed in HISTORY_FIELDS. String values only when actually documented (including explicit negatives). Missing keys may receive editable draft defaults outside the evidence used for reasoning; missing allergy statements are omitted from JSON (renderer adds the editable unknown/date template). Surgical history one actual procedure per line with date. For allergies, only say patient denied on admission date if explicitly confirmed by patient on that admission; preserve prior source/date otherwise. Current medications: list only confirmed current meds, not all historical prescriptions, not stopped/planned meds; one per line, name + strength + dose + frequency + route, preserve known units/route, omit unknown components. Non-herbal/non-supplement meds go in ntuh as requested, mark known external origin inline; other field only if specifically needed, do not duplicate. Herbal and supplement separate. Do not infer any denied habit/TOCC from silence. For TOCC, omit unknown/not documented/missing entries entirely so the renderer keeps the exact editable template, including Occupation: non-contributed. Only replace a default with specifically documented information; routine unremarkable ER records do not change any template fields.
 - ros: object keyed by EXACT ROS item from supplied list. Values {"text":"short explanation", "source":"current"|"OPD"|"ER"|"consult"|"previous admission"|"history", "date":"documented date/time or empty"}. Include only documented relevant positive symptoms or findings (recent OPD/ER/consult acceptable with attribution; not resolved historic symptoms). Do not list negatives. Do not use a diagnosis alone as a positive symptom unless template specifically names that condition and documented as present.
-- pe: object keyed by exact PE slot ID. Values same sourced object. text replaces ONLY that slot, retaining its label and wording style, e.g. 'Muscle power: UE 5/5; LE 4/3'. Source current ONLY from confirmed dedicated PE. Recent OPD/ER/consult findings may be included with source/date; never make them current. If no documentation for slot, omit key. For all PE slots, omit unchanged routine normal findings (including those in OPD/ER); for neurological slots preserve the original normal wording (clear and oriented, GCS E4M6V5, full power, steady gait). Only supply a genuine documented difference from the template. Do not replace a normal template with unknown/not documented. When replacing a fragment containing multiple facts, include only documented facts; no assumed normal findings. No default values. If an abnormal finding has no suitable slot, include it within the closest relevant slot, not a new key.
+- pe: object keyed by exact PE slot ID. Values same sourced object. text replaces ONLY that slot, retaining its label and wording style, e.g. 'Muscle power: UE 5/5; LE 4/3'. Source current ONLY from confirmed dedicated PE. Recent OPD/ER/consult findings may be included with source/date; never make them current. If no documentation for slot, omit key. Use reserved key "other" (array of sourced findings) for findings with no matching anatomical slot, including spinal or musculoskeletal examination, tenderness, numbness and straight-leg raise; Python inserts them at the very start of PE. NEVER put unrelated findings under Genitalia. Genitalia is only for actual genital examination. For all PE slots, omit unchanged routine normal findings (including those in OPD/ER); for neurological slots preserve the original normal wording (clear and oriented, GCS E4M6V5, full power, steady gait). Only supply a genuine documented difference from the template. Do not replace a normal template with unknown/not documented. When replacing a fragment containing multiple facts, include only documented facts; no assumed normal findings. No default values. If an abnormal finding has no suitable slot, include it within the closest relevant slot, not a new key.
 - hospital_diagnoses: map exact supplied 'YYYY/MM/DD|YYYY/MM/DD' keys to main documented diagnosis for that hospitalization. Do not infer dates or diagnoses. current_admission_diagnosis: documented main diagnosis for this admission, only from confirmed diagnosis list.
 - imaging: array of {name,date,text}, actual reports only, preserve actual report calendar date (YYYY/MM/DD, no clock time; empty if unknown), not inferred admission date; no default normal result. Include relevant recent imaging reports.
 - labs: object keyed by exact lab labels supplied. Each value {"value":"numeric text", "unit":"original unit", "date":"YYYY/MM/DD or empty", "current_admission":true, "explicit_current":true/false}. ONLY actual current-admission results; no old or preadmission results, no normal guesses, no inferred units, no placeholders. If no date use only explicit clinician attribution to this admission (explicit_current:true). Dates must not precede admission. Use most recent result for each item. Ca means total calcium, not ionized; do not mix. Only use the supplied LAB_KEYS for the structured Lab section. Return extra_labs as [] (compatibility field).
 - objective_pe: array of short strings, one concise key finding per item. Prefer confirmed current PE, include only relevant prior abnormal findings with source and date/time if known. For findings on the admission calendar day, omit date/time but keep source if not current. Omit all standalone routine normal findings: normal BP, normal TPR, regular cardiac rhythm, normal gait/power, normal heart/lung exam, unremarkable ER results, etc. Retain relevant abnormal findings and only specific negatives essential to clinical reasoning. Do not include missing-data statements. If no relevant findings, return []. No normal template assumptions. No narrative paragraphs.
+- objective_pe_normal: boolean; true ONLY when the dedicated current-admission PE explicitly documents a grossly normal examination as a whole (not merely normal vital signs or a single normal system) with no documented abnormalities. False if not documented or any abnormal finding. Never infer normal from the editable template or missing data.
 - objective_image: array of short strings, one concise actual imaging finding/report per item with calendar date only (no hours or minutes) if known; [] if no actual report. No unconfirmed template or narrative paragraphs.
 - plans: object keyed by EVERY exact supplied Active plan heading, including important symptom diagnoses. Each value MUST be a nonempty array of short action phrases, normally 1–3 bullets per diagnosis, focused on the main treatment and essential care. When a procedure and date are explicitly planned, use the exact procedure and date, e.g. ['transarterial embolization on 2026/12/18', 'Post-OP care']. This is a formatting example, never a default procedure/date. Do not add routine generic monitoring, repetitive explanations, boilerplate workup or long sentences. Include clinically necessary additional measures for complex or unstable cases; never truncate essential care merely to meet a bullet target. Keep the future procedure in the plan only, not the narrative. If date is not documented, omit the date. Use Post-OP care only when relevant. If definitive treatment is uncertain, propose relevant evaluation, monitoring or decision-making instead of inventing an order. Never leave any active plan blank or use placeholders. No new diagnoses, no claims that proposed measures already occurred. No Underlying headers. Use [] only for objective fields with no findings; plans can be {} only when no Active diagnoses exist.
 """
@@ -3779,11 +3920,18 @@ Manual diagnosis seed / editable diagnosis:
     try:
         structured = parse_json_response(raw)
         if not isinstance(structured, dict): raise ValueError("final JSON must be object")
+        if confirmed_pe and re.fullmatch(r"\s*(?:(?:physical examination|PE)\s*[:：=]?\s*)?(?:grossly normal|normal|unremarkable|within normal limits)[.\s]*", confirmed_pe, re.I):
+            structured["objective_pe_normal"] = True
         if not confirmed_pe:
             pe_values = dict_field(structured, "pe")
             structured["pe"] = {k:v for k,v in pe_values.items() if isinstance(v,dict) and v.get("source") != "current"}
             # Keep documented historical findings explicitly attributed, without implying current confirmation.
+            old_other = pe_values.get("other", [])
+            if isinstance(old_other, list):
+                structured["pe"]["other"] = [v for v in old_other if isinstance(v,dict) and v.get("source") != "current"]
+            structured["objective_pe_normal"] = False
             historical = [sourced_finding(v, pe=True) for k,v in structured["pe"].items() if k in PE_SLOTS]
+            historical.extend(pe_unclassified(structured["pe"]))
             structured["objective_pe"] = list(dict.fromkeys(v for v in historical if v))
         result, sections = render_final_admission(structured, case, chief_complaint or "", admission_purpose or "", diagnosis_text, forced_admission_date, stays)
     except (ValueError, TypeError, KeyError) as exc:
@@ -4507,7 +4655,7 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
             register_status = gr.Markdown("")
 
     with gr.Column(visible=False, elem_id="clinical-workspace-panel") as app_panel:
-        gr.Markdown("# Clinical AI Workspace v9.7.18", elem_id="clinical-workspace-top")
+        gr.Markdown("# Clinical AI Workspace v9.7.19", elem_id="clinical-workspace-top")
         retrieval_bridge = gr.HTML(retrieval_marker(None))
         autosave_receipt = gr.Textbox(value="", visible=False, interactive=False)
         autosave_btn = gr.Button("Idle Save", elem_id="clinical-idle-save-trigger")
@@ -4559,15 +4707,16 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
                             save_workspace_btn = gr.Button("💾 Save Workspace", elem_id="clinical-manual-save")
                             reload_workspace_btn = gr.Button("🔄 Reload Workspace", elem_id="his-reload-workspace")
                         case_status_message = gr.Markdown("", elem_id="his-case-status")
+                        gr.Markdown("Case 保留：超過 14 天未開啟或更新將自動清除（含封存；舊版自升級日起計）。請將必要病歷保存於院方正式系統。")
                         gr.HTML('<div id="clinical-autosave-hint" role="status">有變更時，閒置 3 分鐘自動儲存。</div>')
                         autosave_status = gr.Markdown("", elem_id="clinical-autosave-status")
                         import_records_btn = gr.Button("Retrieve Medical Records / 擷取病歷", elem_id="his-import-records")
                         gr.HTML("<div id='his-refresh-client-status' role='status'>按下才開始背景擷取目前 Active Case。擷取成功補入空白 Admission；重新擷取另保留獨立資料，不覆蓋已有內容。</div>")
                         his_import_status = gr.Markdown("Portal Import Status：等待 Portal Connector。" if HIS_RECORD_IMPORT_ENABLED else "Portal Import Status：病歷匯入未啟用（須院方核准）。", elem_id="his-record-status")
-                        gr.HTML('<span id="his-v05-approval" data-treatment="1" data-refresh="1" data-auto-admission="0" data-auto-refresh="1" data-manual-capture="1" data-auto-manual="1" data-discharge="1" data-progress-orders="1" data-enabled="' + ("1" if HIS_RECORD_IMPORT_ENABLED else "0") + '"></span>')
+                        gr.HTML('<span id="his-v05-approval" data-treatment="1" data-refresh="1" data-auto-admission="0" data-auto-refresh="1" data-manual-capture="1" data-auto-manual="1" data-discharge="1" data-progress-orders="1" data-progress-vitals="1" data-enabled="' + ("1" if HIS_RECORD_IMPORT_ENABLED else "0") + '"></span>')
                         gr.HTML("""<section id="his-workspace-retrieval-monitor" data-version="1">
                             <strong>Portal 擷取進度 / Retrieval Progress</strong>
-                            <p id="clinical-connector-version" data-minimum="0.8.12" role="status" aria-live="polite">等待 Connector 連線（建議 V0.8.12）</p>
+                            <p id="clinical-connector-version" data-minimum="0.8.13" role="status" aria-live="polite">等待 Connector 連線（建議 V0.8.13）</p>
                             <p id="his-monitor-status" role="status" aria-live="polite">等待 Connector 連線或開始擷取。</p>
                             <progress id="his-monitor-progress" max="1" value="0" aria-label="病歷擷取進度"></progress>
                             <p id="his-monitor-counts"></p>
@@ -4656,12 +4805,21 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
                                   <label for="his-progress-orders-date">預計日 / Planned date</label><br>
                                   <input id="his-progress-orders-date" type="date" style="padding:8px;border:1px solid #64748b;border-radius:6px;background:transparent;color:inherit;color-scheme:light dark">
                                   <button id="his-progress-orders-fetch" type="button" style="margin-left:8px;padding:9px 16px;border-radius:6px;background:#4f46e5;color:white;font-weight:600">擷取診療醫令 / Fetch orders</button>
-                                  <p id="his-progress-orders-status" role="status" aria-live="polite">請載入 Case 後擷取當日醫令（1 天）。僅為醫令核對，不代表報告或完成執行；需 Connector V0.8.12。</p>
-                                  <label>Lab orders / 抽血醫令</label>
+                                  <p id="his-progress-orders-status" role="status" aria-live="polite">請載入 Case 後擷取當日醫令（1 天）。依 Portal 原始醫令區塊顯示（不限定抽血或影像）；不代表報告或完成執行；需 Connector V0.8.13。</p>
+                                  <label>Examination orders I / 檢查醫令 I</label>
                                   <textarea id="his-progress-orders-lab" readonly rows="10" style="width:100%;resize:vertical;padding:8px;border:1px solid #64748b;border-radius:6px;background:transparent;color:inherit"></textarea>
-                                  <label>Imaging orders / 影像醫令</label>
+                                  <label>Examination orders II / 檢查醫令 II</label>
                                   <textarea id="his-progress-orders-image" readonly rows="8" style="width:100%;resize:vertical;padding:8px;border:1px solid #64748b;border-radius:6px;background:transparent;color:inherit"></textarea>
                                   <small>本版為擷取驗證：預覽只保留於目前頁面，不寫入 Case、不呼叫 AI；換 Case／日期即清除。後續將加入檢查結果、前次 Progress 與生成。</small>
+                                  <hr style="margin:18px 0">
+                                  <button id="his-progress-vitals-fetch" type="button" style="padding:9px 16px;border-radius:6px;background:#4f46e5;color:white;font-weight:600">擷取生命徵象 / Vital signs</button>
+                                  <p id="his-progress-vitals-status" role="status" aria-live="polite">讀取「生」目前顯示區間的生命徵象、I/O、處方與給藥註記。僅供核對。</p>
+                                  <label>Vital signs / 生命徵象及評估原始紀錄</label>
+                                  <textarea id="his-progress-vitals-records" readonly rows="12" style="width:100%;resize:vertical;padding:8px;border:1px solid #64748b;border-radius:6px;background:transparent;color:inherit"></textarea>
+                                  <label>I/O / 輸入輸出</label>
+                                  <textarea id="his-progress-vitals-io" readonly rows="6" style="width:100%;resize:vertical;padding:8px;border:1px solid #64748b;border-radius:6px;background:transparent;color:inherit"></textarea>
+                                  <label>Prescriptions & MAR / 處方與給藥註記（區分兩者）</label>
+                                  <textarea id="his-progress-vitals-meds" readonly rows="12" style="width:100%;resize:vertical;padding:8px;border:1px solid #64748b;border-radius:6px;background:transparent;color:inherit"></textarea>
                                 </div>''')
                             with gr.Tab("Weekly Summary"):
                                 weekly_week_range = gr.Textbox(label="本週時間範圍 / Week Date Range（建議填寫，例如 2026/04/08-2026/04/14）", lines=2, elem_classes=["clinical-autosave-field"])
@@ -4678,7 +4836,7 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
 
                             with gr.Tab("Discharge Note"):
                                 discharge_import_btn = gr.Button("Import latest Progress Note / 自動帶入", elem_id="his-discharge-import", variant="secondary")
-                                gr.HTML('<div id="his-discharge-client-status" role="status" aria-live="polite">由 Portal 最新病程帶入日期及原文（請核對實際出院日期）；需 Connector V0.8.12。</div>')
+                                gr.HTML('<div id="his-discharge-client-status" role="status" aria-live="polite">由 Portal 最新病程帶入日期及原文（請核對實際出院日期）；需 Connector V0.8.13。</div>')
                                 discharge_weekly = gr.Textbox(label="All weekly summaries (optional)", lines=15, elem_classes=["clinical-autosave-field"])
                                 discharge_events = gr.Textbox(label="Final week events & timeline", lines=10, elem_id="his-discharge-events", elem_classes=["clinical-autosave-field"])
                                 discharge_date_box = gr.Textbox(label="Discharge Date（YYYY/MM/DD）", lines=1, elem_id="his-discharge-date", elem_classes=["clinical-autosave-field"])
@@ -4733,8 +4891,8 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
                 retrieval_status = gr.Markdown("")
 
     retrieval_outputs = [*retrieval_controls, *retrieval_labels, retrieval_bridge, retrieval_status]
-    retrieval_save.click(guarded(save_retrieval_settings), inputs=[browser_session, user_state, *retrieval_controls], outputs=[*retrieval_outputs, session_status], concurrency_limit=1)
-    retrieval_reset.click(guarded(reset_retrieval_settings), inputs=[browser_session, user_state], outputs=[*retrieval_outputs, session_status], concurrency_limit=1)
+    retrieval_save.click(guarded(save_retrieval_settings, soft_fail=len(retrieval_outputs)+1), inputs=[browser_session, user_state, *retrieval_controls], outputs=[*retrieval_outputs, session_status], concurrency_limit=1)
+    retrieval_reset.click(guarded(reset_retrieval_settings, soft_fail=len(retrieval_outputs)+1), inputs=[browser_session, user_state], outputs=[*retrieval_outputs, session_status], concurrency_limit=1)
 
     # auth
     register_btn.click(
@@ -4744,14 +4902,14 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
     )
     gr.on(
         triggers=[login_btn.click, login_username.submit, login_password.submit],
-        fn=login_with_settings,
+        fn=soft_callback(login_with_settings, 21+len(retrieval_outputs)),
         trigger_mode="once",
         concurrency_limit=1,
         inputs=[login_username, login_password, browser_session],
         outputs=[browser_session, user_state, workspace_user_state, current_user_banner, login_panel, app_panel, case_selector, case_list_preview, selected_case_id, login_status, login_username, login_password, admin_panel, admin_user_selector, admin_user_summary, admin_user_json, admin_cases_json, admin_status, session_timer, renew_btn, session_status, *retrieval_outputs],
     )
     demo.load(
-        restore_with_settings,
+        soft_callback(restore_with_settings, 21+len(retrieval_outputs)),
         inputs=[browser_session],
         outputs=[browser_session, user_state, workspace_user_state, current_user_banner, login_panel, app_panel, case_selector, case_list_preview, selected_case_id, login_status, login_username, login_password, admin_panel, admin_user_selector, admin_user_summary, admin_user_json, admin_cases_json, admin_status, session_timer, renew_btn, session_status, *retrieval_outputs],
         queue=False,
@@ -4760,10 +4918,10 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
     demo.load(fn=None, inputs=None, outputs=None, js=BACK_TO_TOP_JS, queue=False)
     demo.load(fn=None, inputs=None, outputs=None, js=IDLE_AUTOSAVE_JS, queue=False)
     demo.load(fn=None, inputs=None, outputs=None, js=WORKSPACE_CONTROLS_JS, queue=False)
-    session_timer.tick(check_session_timer, inputs=[browser_session, user_state, session_status], outputs=[session_status, session_timer], queue=False, show_progress="hidden")
-    renew_btn.click(renew_login, inputs=[browser_session, user_state], outputs=[session_status], queue=False)
+    session_timer.tick(soft_callback(check_session_timer, 2), inputs=[browser_session, user_state, session_status], outputs=[session_status, session_timer], queue=False, show_progress="hidden")
+    renew_btn.click(soft_callback(renew_login, 1), inputs=[browser_session, user_state], outputs=[session_status], queue=False)
     logout_btn.click(
-        logout_with_settings,
+        soft_callback(logout_with_settings, 67+len(retrieval_outputs)),
         inputs=[user_state, browser_session],
         outputs=[
             browser_session, user_state, workspace_user_state, current_user_banner, login_panel, app_panel, case_selector, case_list_preview,
@@ -4778,7 +4936,7 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
         ],
     )
     admin_logout_btn.click(
-        logout_with_settings,
+        soft_callback(logout_with_settings, 67+len(retrieval_outputs)),
         inputs=[user_state, browser_session],
         outputs=[
             browser_session, user_state, workspace_user_state, current_user_banner, login_panel, app_panel, case_selector, case_list_preview,
@@ -4794,46 +4952,46 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
     )
 
     change_password_btn.click(
-        guarded(change_password),
+        guarded(change_password, soft_fail=5),
         inputs=[browser_session, user_state, old_password_box, new_password_box, confirm_new_password_box],
         outputs=[change_password_status, old_password_box, new_password_box, confirm_new_password_box, session_status],
     )
 
     admin_load_btn.click(
-        guarded(load_admin_user_data),
+        guarded(load_admin_user_data, soft_fail=11),
         inputs=[browser_session, user_state, admin_user_selector],
         outputs=[workspace_user_state, app_panel, case_selector, case_list_preview, selected_case_id, case_summary, admin_user_summary, admin_user_json, admin_cases_json, admin_status, session_status],
     )
     admin_reset_btn.click(
-        guarded(admin_reset_password),
+        guarded(admin_reset_password, soft_fail=5),
         inputs=[browser_session, user_state, admin_user_selector],
         outputs=[admin_user_summary, admin_user_json, admin_cases_json, admin_status, session_status],
     )
     admin_delete_btn.click(
-        guarded(delete_registered_user),
+        guarded(delete_registered_user, soft_fail=6),
         inputs=[browser_session, user_state, admin_user_selector],
         outputs=[admin_user_selector, admin_user_summary, admin_user_json, admin_cases_json, admin_status, session_status],
     )
 
     # Sidebar refresh / filter
     status_filter.change(
-        guarded(refresh_sidebar_ui, workspace=True),
+        guarded(refresh_sidebar_ui, workspace=True, soft_fail=4),
         inputs=[browser_session, user_state, workspace_user_state, status_filter, case_search, selected_case_id],
         outputs=[case_selector, case_list_preview, selected_case_id, session_status],
     )
     case_search.submit(
-        guarded(refresh_sidebar_ui, workspace=True),
+        guarded(refresh_sidebar_ui, workspace=True, soft_fail=4),
         inputs=[browser_session, user_state, workspace_user_state, status_filter, case_search, selected_case_id],
         outputs=[case_selector, case_list_preview, selected_case_id, session_status],
     )
     refresh_sidebar_btn.click(
-        guarded(refresh_sidebar_ui, workspace=True),
+        guarded(refresh_sidebar_ui, workspace=True, soft_fail=4),
         inputs=[browser_session, user_state, workspace_user_state, status_filter, case_search, selected_case_id],
         outputs=[case_selector, case_list_preview, selected_case_id, session_status],
     )
 
     create_event = create_case_btn.click(
-        guarded(create_case, workspace=True),
+        guarded(create_case, workspace=True, soft_fail=59, error_index=8),
         inputs=[browser_session, user_state, workspace_user_state, new_mrn, new_name, new_age, new_sex, status_filter, case_search],
         outputs=[case_selector, case_list_preview, selected_case_id, case_summary, new_mrn, new_name, new_age, new_sex, case_status_message,
             status_filter, case_search, his_receipt,
@@ -4844,12 +5002,12 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
             or_history, or_meds, or_surgery, or_extra, or_out,
             handoff_problem, handoff_assessment, handoff_plan, handoff_out, his_payload, his_import_status, session_status],
     )
-    create_event.success(fn=None, inputs=None, outputs=None, js="""() => { window.dispatchEvent(new CustomEvent('clinical-his-case-created')); }""", queue=False)
+    create_event.success(fn=None, inputs=None, outputs=None, js="""() => { if(document.getElementById('his-case-status')?.textContent.includes('已建立新 case：')) window.dispatchEvent(new CustomEvent('clinical-his-case-created')); }""", queue=False)
     import_his_btn.click(fn=None, inputs=None, outputs=None, js="""() => { const el = document.getElementById('his-connector-client-status'); if(el) el.textContent = '已發出查詢要求，需安裝相容 Connector。'; window.dispatchEvent(new CustomEvent('clinical-his-import-patient')); }""", queue=False)
-    import_records_btn.click(fn=None, inputs=None, outputs=None, js="""() => { const el=document.getElementById('his-refresh-client-status'); if(el) el.textContent='未收到 Connector 操作；請確認已更新至 V0.8.12 並重新整理頁面。'; window.dispatchEvent(new CustomEvent('clinical-his-import-records')); }""", queue=False)
+    import_records_btn.click(fn=None, inputs=None, outputs=None, js="""() => { const el=document.getElementById('his-refresh-client-status'); if(el) el.textContent='未收到 Connector 操作；請確認已更新至 V0.8.13 並重新整理頁面。'; window.dispatchEvent(new CustomEvent('clinical-his-import-records')); }""", queue=False)
 
     his_apply_event = his_apply_btn.click(
-        guarded(apply_his_records, workspace=True),
+        guarded(apply_his_records, workspace=True, soft_fail=20, error_index=17),
         inputs=[browser_session, user_state, workspace_user_state, selected_case_id, his_payload,
             history1, outpatient1, emergency1, consult1, labs1, treatment1,
             history2, outpatient2, emergency2, consult2, labs2, treatment2, admission_date2, diagnosis2, chief1, chief2],
@@ -4857,10 +5015,10 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
             history2, outpatient2, emergency2, consult2, labs2, treatment2, admission_date2, diagnosis2, chief1, chief2,
             case_summary, his_import_status, his_payload, session_status],
     )
-    his_apply_event.success(fn=lambda: (False, gr.update(interactive=False)), inputs=[], outputs=[saved_refresh_confirm, saved_refresh_apply], queue=False)
+    his_apply_event.success(fn=lambda status: (False, gr.update(interactive=False)) if (status or "").startswith("Portal Import Status｜已匯入：") else (gr.skip(), gr.skip()), inputs=[his_import_status], outputs=[saved_refresh_confirm, saved_refresh_apply], queue=False)
     saved_refresh_confirm.change(fn=lambda checked: gr.update(interactive=bool(checked)), inputs=[saved_refresh_confirm], outputs=[saved_refresh_apply], queue=False)
     saved_refresh_apply.click(
-        guarded(apply_saved_portal_refresh, workspace=True),
+        guarded(apply_saved_portal_refresh, workspace=True, soft_fail=20, error_index=17),
         inputs=[browser_session, user_state, workspace_user_state, selected_case_id, saved_refresh_confirm, case_summary,
             history1, outpatient1, emergency1, consult1, labs1, treatment1,
             history2, outpatient2, emergency2, consult2, labs2, treatment2, admission_date2, diagnosis2, chief1, chief2],
@@ -4870,7 +5028,7 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
     )
     selected_case_id.change(fn=lambda: (False, gr.update(interactive=False)), inputs=[], outputs=[saved_refresh_confirm, saved_refresh_apply], queue=False)
     load_case_btn.click(
-        guarded(load_selected_case, workspace=True),
+        guarded(load_selected_case, workspace=True, soft_fail=48, error_index=46),
         inputs=[browser_session, user_state, workspace_user_state, case_selector],
         outputs=[
             selected_case_id, case_summary,
@@ -4886,7 +5044,7 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
     def load_case_on_change(payload, current_username, workspace_username, case_id):
         if not case_id:
             return (None, patient_summary_md(None), *empty_stage1(), *empty_stage2(), *empty_weekly(), *empty_discharge(), *empty_or(), *empty_handoff(), "", session_notice(payload, current_username))
-        return guarded(load_selected_case, workspace=True)(payload, current_username, workspace_username, case_id)
+        return guarded(load_selected_case, workspace=True, soft_fail=48, error_index=46)(payload, current_username, workspace_username, case_id)
 
     case_selector.change(
         load_case_on_change,
@@ -4904,7 +5062,7 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
     )
 
     manual_save_event = save_workspace_btn.click(
-        guarded(save_workspace, workspace=True),
+        guarded(save_workspace, workspace=True, soft_fail=3, error_index=1),
         inputs=[browser_session, user_state, workspace_user_state, selected_case_id,
             chief1, purpose1, history1, outpatient1, emergency1, consult1, labs1, treatment1, timeline1, output1,
             chief2, purpose2, history2, outpatient2, emergency2, consult2, timeline2, labs2, treatment2, add_hist, pe2, extra2, admission_date2, diagnosis2, output2,
@@ -4915,9 +5073,9 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
         ],
         outputs=[case_summary, case_status_message, session_status],
     )
-    manual_save_event.success(fn=None, inputs=None, outputs=None, js="() => { window.__clinicalIdleSave?.manualDone(); return []; }", queue=False)
+    manual_save_event.success(fn=None, inputs=None, outputs=None, js="() => { if(document.getElementById('his-case-status')?.textContent.includes('Workspace saved:')) window.__clinicalIdleSave?.manualDone(); return []; }", queue=False)
     autosave_event = autosave_btn.click(
-        guarded(workspace_auto_save, workspace=True),
+        guarded(workspace_auto_save, workspace=True, soft_fail=3, error_index=1),
         inputs=[browser_session, user_state, workspace_user_state, selected_case_id, case_summary, autosave_receipt,
             chief1, purpose1, history1, outpatient1, emergency1, consult1, labs1, treatment1, timeline1, output1,
             chief2, purpose2, history2, outpatient2, emergency2, consult2, timeline2, labs2, treatment2, add_hist, pe2, extra2, admission_date2, diagnosis2, output2,
@@ -4931,7 +5089,7 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
     )
     autosave_event.then(fn=None, inputs=None, outputs=None, js="() => { window.__clinicalIdleSave?.done(); return []; }", queue=False)
     reload_workspace_btn.click(
-        guarded(load_selected_case, workspace=True),
+        guarded(load_selected_case, workspace=True, soft_fail=48, error_index=46),
         inputs=[browser_session, user_state, workspace_user_state, selected_case_id],
         outputs=[
             selected_case_id, case_summary,
@@ -4946,17 +5104,17 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
     )
 
     discharge_case_btn.click(
-        guarded(move_case_to_archive, workspace=True),
+        guarded(move_case_to_archive, workspace=True, soft_fail=6),
         inputs=[browser_session, user_state, workspace_user_state, selected_case_id, status_filter, case_search],
         outputs=[case_selector, case_list_preview, selected_case_id, case_summary, case_status_message, session_status],
     )
     restore_case_btn.click(
-        guarded(restore_case, workspace=True),
+        guarded(restore_case, workspace=True, soft_fail=6),
         inputs=[browser_session, user_state, workspace_user_state, selected_case_id, status_filter, case_search],
         outputs=[case_selector, case_list_preview, selected_case_id, case_summary, case_status_message, session_status],
     )
     delete_case_btn.click(
-        guarded(delete_case, workspace=True),
+        guarded(delete_case, workspace=True, soft_fail=50),
         inputs=[browser_session, user_state, workspace_user_state, selected_case_id, status_filter, case_search],
         outputs=[
             case_selector, case_list_preview, selected_case_id, case_summary,
@@ -4971,7 +5129,7 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
     )
 
     btn1.click(
-        guarded(admission_stage1, workspace=True),
+        guarded(admission_stage1, workspace=True, soft_fail=16),
         inputs=[browser_session, user_state, workspace_user_state, selected_case_id, chief1, purpose1, history1, outpatient1, emergency1, consult1, labs1, treatment1, diagnosis2,
                 chief2, purpose2, history2, outpatient2, emergency2, consult2, timeline2, labs2, treatment2, add_hist, pe2],
         outputs=[timeline1, output1, case_summary, diagnosis2, chief2, purpose2, history2, outpatient2, emergency2, consult2, timeline2, labs2, treatment2, add_hist, pe2, session_status],
@@ -4984,7 +5142,7 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
         outputs=[chief2, purpose2, history2, outpatient2, emergency2, consult2, timeline2, labs2, treatment2, add_hist, pe2, diagnosis2],
     )
     btn2.click(
-        guarded(admission_stage2, workspace=True),
+        guarded(admission_stage2, workspace=True, soft_fail=4),
         inputs=[browser_session, user_state, workspace_user_state, selected_case_id, chief2, purpose2, history2, outpatient2, emergency2, consult2, timeline2, labs2, treatment2, add_hist, pe2, extra2, admission_date2, diagnosis2],
         outputs=[output2, case_summary, or_history, session_status],
     )
@@ -4993,23 +5151,23 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
     btn2_clear.click(lambda: empty_stage2(), outputs=[chief2, purpose2, history2, outpatient2, emergency2, consult2, timeline2, labs2, treatment2, add_hist, pe2, extra2, admission_date2, diagnosis2, output2])
 
     weekly_btn.click(
-        guarded(weekly_summary, workspace=True),
+        guarded(weekly_summary, workspace=True, soft_fail=4),
         inputs=[browser_session, user_state, workspace_user_state, selected_case_id, weekly_week_range, weekly_assessment, weekly_lab, weekly_exam, weekly_prev],
         outputs=[weekly_out, case_summary, discharge_weekly, session_status],
     )
     weekly_clear.click(lambda: empty_weekly(), outputs=[weekly_week_range, weekly_assessment, weekly_lab, weekly_exam, weekly_prev, weekly_out])
 
-    discharge_import_btn.click(fn=None, inputs=None, outputs=None, js="""() => { const el=document.getElementById('his-discharge-client-status'); if(el) el.textContent='未偵測到支援此功能的 Connector，請更新至 V0.8.12 並重新整理 Workspace。'; return []; }""", queue=False)
+    discharge_import_btn.click(fn=None, inputs=None, outputs=None, js="""() => { const el=document.getElementById('his-discharge-client-status'); if(el) el.textContent='未偵測到支援此功能的 Connector，請更新至 V0.8.13 並重新整理 Workspace。'; return []; }""", queue=False)
     discharge_copy.click(copy_weekly_to_discharge, inputs=[weekly_out], outputs=[discharge_weekly])
     discharge_btn.click(
-        guarded(discharge_note, workspace=True),
+        guarded(discharge_note, workspace=True, soft_fail=3),
         inputs=[browser_session, user_state, workspace_user_state, selected_case_id, discharge_weekly, discharge_events, discharge_date_box],
         outputs=[discharge_out, case_summary, session_status],
     )
     discharge_clear.click(lambda: empty_discharge(), outputs=[discharge_weekly, discharge_events, discharge_date_box, discharge_out])
 
     handoff_btn.click(
-        guarded(handoff_summary, workspace=True),
+        guarded(handoff_summary, workspace=True, soft_fail=3),
         inputs=[browser_session, user_state, workspace_user_state, selected_case_id, handoff_problem, handoff_assessment, handoff_plan],
         outputs=[handoff_out, case_summary, session_status],
     )
@@ -5017,14 +5175,14 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
 
     or_copy_history.click(copy_history_to_or, inputs=[history2], outputs=[or_history])
     or_btn.click(
-        guarded(or_briefing, workspace=True),
+        guarded(or_briefing, workspace=True, soft_fail=3),
         inputs=[browser_session, user_state, workspace_user_state, selected_case_id, or_history, or_meds, or_surgery, or_extra],
         outputs=[or_out, case_summary, session_status],
     )
     or_clear.click(lambda: empty_or(), outputs=[or_history, or_meds, or_surgery, or_extra, or_out])
 
     admin_user_search.submit(
-        guarded(refresh_admin_user_search),
+        guarded(refresh_admin_user_search, soft_fail=6),
         inputs=[browser_session, user_state, admin_user_search],
         outputs=[admin_user_selector, admin_user_summary, admin_user_json, admin_cases_json, admin_status, session_status],
     )
@@ -5037,6 +5195,8 @@ if __name__ == "__main__":
     print("OPENAI_MODEL:", os.environ.get("OPENAI_MODEL", "gpt-6.2-sol").strip() or "gpt-6.2-sol")
     print("DEBUG APP_DATA_DIR:", APP_DATA_DIR)
     print("DEBUG USERS_DB_PATH:", USERS_DB_PATH)
+
+    threading.Thread(target=retention_worker, name="case-retention", daemon=True).start()
 
     demo.launch(
         server_name="0.0.0.0",
