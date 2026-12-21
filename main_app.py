@@ -2193,7 +2193,7 @@ STYLE:
 # =========================================================
 # Case management
 # =========================================================
-def create_case(username, mrn, name, age, sex, status_filter, keyword):
+def create_case(username, mrn, name, age, sex, status_filter, keyword, ward_hint=""):
     mrn = (mrn or "").strip()
     name = (name or "").strip()
     age = (age or "").strip()
@@ -2209,6 +2209,18 @@ def create_case(username, mrn, name, age, sex, status_filter, keyword):
             if case.get("mrn") == mrn and case.get("status") == "active":
                 raise gr.Error("已有相同病歷號的 active case。")
         case = default_case_record(mrn, name, age, sex)
+        date = ""
+        if HIS_RECORD_IMPORT_ENABLED and ward_hint:
+            try:
+                identity, day, stamp = json.loads(ward_hint)
+                if (identity == [mrn, name, age, sex] and isinstance(day, str)
+                        and 0 <= now_taiwan().timestamp() - float(stamp) <= 600):
+                    date = explicit_admission_date(day)
+                    if date > now_taiwan().strftime("%Y/%m/%d"):
+                        date = ""
+            except (ValueError, TypeError):
+                pass
+        case["admission"]["stage2"]["admission_date"] = date
         case["portal_initial_capture"] = "pending"
         case["workspace_revision"] = uuid.uuid4().hex
         db["cases"].append(case)
@@ -2218,9 +2230,9 @@ def create_case(username, mrn, name, age, sex, status_filter, keyword):
     receipt = json.dumps({"event": "case_created", "case_id": case["id"], "mrn": mrn, "created_at": case["created_at"]}, ensure_ascii=False)
     return (
         sidebar_dropdown, sidebar_md, selected_case_id, patient_summary_md(case),
-        *empty_case_form(), f"已建立新 case：{mrn} / {name}",
+        *empty_case_form(), f"已建立新 case：{mrn} / {name}" + (f"｜請核對入院日 {date}" if date else ""),
         "Active", "", receipt,
-        *empty_stage1(), *empty_stage2(), *empty_weekly(), *empty_discharge(), *empty_or(), *empty_handoff(),
+        *empty_stage1(), *empty_stage2()[:12], date, "", "", *empty_weekly(), *empty_discharge(), *empty_or(), *empty_handoff(),
         "", "Portal Import Status：等待 Connector。",
     )
 
@@ -4655,7 +4667,7 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
             register_status = gr.Markdown("")
 
     with gr.Column(visible=False, elem_id="clinical-workspace-panel") as app_panel:
-        gr.Markdown("# Clinical AI Workspace v9.7.19", elem_id="clinical-workspace-top")
+        gr.Markdown("# Clinical AI Workspace v9.7.20", elem_id="clinical-workspace-top")
         retrieval_bridge = gr.HTML(retrieval_marker(None))
         autosave_receipt = gr.Textbox(value="", visible=False, interactive=False)
         autosave_btn = gr.Button("Idle Save", elem_id="clinical-idle-save-trigger")
@@ -4690,6 +4702,7 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
 
                         gr.Markdown("### 新增病人 / Create Case")
                         new_mrn = gr.Textbox(label="病歷號 MRN", elem_id="his-create-mrn")
+                        ward_hint = gr.Textbox(interactive=True, elem_id="his-ward-hint", visible="hidden")
                         import_his_btn = gr.Button("Import from Portal", elem_id="his-import-patient")
                         new_name = gr.Textbox(label="姓名 Name", elem_id="his-create-name")
                         new_age = gr.Textbox(label="年齡 Age", elem_id="his-create-age")
@@ -4716,7 +4729,7 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
                         gr.HTML('<span id="his-v05-approval" data-treatment="1" data-refresh="1" data-auto-admission="0" data-auto-refresh="1" data-manual-capture="1" data-auto-manual="1" data-discharge="1" data-progress-orders="1" data-progress-vitals="1" data-enabled="' + ("1" if HIS_RECORD_IMPORT_ENABLED else "0") + '"></span>')
                         gr.HTML("""<section id="his-workspace-retrieval-monitor" data-version="1">
                             <strong>Portal 擷取進度 / Retrieval Progress</strong>
-                            <p id="clinical-connector-version" data-minimum="0.8.13" role="status" aria-live="polite">等待 Connector 連線（建議 V0.8.13）</p>
+                            <p id="clinical-connector-version" data-minimum="0.8.14" role="status" aria-live="polite">等待 Connector 連線（建議 V0.8.14）</p>
                             <p id="his-monitor-status" role="status" aria-live="polite">等待 Connector 連線或開始擷取。</p>
                             <progress id="his-monitor-progress" max="1" value="0" aria-label="病歷擷取進度"></progress>
                             <p id="his-monitor-counts"></p>
@@ -4805,12 +4818,19 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
                                   <label for="his-progress-orders-date">預計日 / Planned date</label><br>
                                   <input id="his-progress-orders-date" type="date" style="padding:8px;border:1px solid #64748b;border-radius:6px;background:transparent;color:inherit;color-scheme:light dark">
                                   <button id="his-progress-orders-fetch" type="button" style="margin-left:8px;padding:9px 16px;border-radius:6px;background:#4f46e5;color:white;font-weight:600">擷取診療醫令 / Fetch orders</button>
-                                  <p id="his-progress-orders-status" role="status" aria-live="polite">請載入 Case 後擷取當日醫令（1 天）。依 Portal 原始醫令區塊顯示（不限定抽血或影像）；不代表報告或完成執行；需 Connector V0.8.13。</p>
+                                  <p id="his-progress-orders-status" role="status" aria-live="polite">請載入 Case 後擷取當日醫令（1 天）。依 Portal 原始醫令區塊顯示（不限定抽血或影像）；不代表報告或完成執行；需 Connector V0.8.14。</p>
                                   <label>Examination orders I / 檢查醫令 I</label>
                                   <textarea id="his-progress-orders-lab" readonly rows="10" style="width:100%;resize:vertical;padding:8px;border:1px solid #64748b;border-radius:6px;background:transparent;color:inherit"></textarea>
                                   <label>Examination orders II / 檢查醫令 II</label>
                                   <textarea id="his-progress-orders-image" readonly rows="8" style="width:100%;resize:vertical;padding:8px;border:1px solid #64748b;border-radius:6px;background:transparent;color:inherit"></textarea>
-                                  <small>本版為擷取驗證：預覽只保留於目前頁面，不寫入 Case、不呼叫 AI；換 Case／日期即清除。後續將加入檢查結果、前次 Progress 與生成。</small>
+                                  <hr>
+                                  <h3>報告核對 / Reports</h3>
+                                  <p>先擷取病程日的醫令。填入回查起日可逐日補查本次住院尚未讀取的醫令，天數越多越久。留空只核對已讀日期。已讀醫令會持續複查，切換病例或重整後清除。報告不存入病例、不送 AI。</p>
+                                  <label>回查起日（選填） <input type="date" id="his-report-from" style="background:transparent;color:inherit"></label>
+                                  <button type="button" id="his-report-fetch" style="padding:9px 16px;background:#036b67;color:white;border-radius:6px">讀取「報」與核對醫令</button>
+                                  <button type="button" id="his-report-clear">停止並清除待查清單</button>
+                                  <p id="his-report-status" role="status">尚未查詢｜需 Connector V0.8.14</p>
+                                  <textarea readonly id="his-report-preview" aria-label="報告原文與待核對項目" rows="14" style="width:100%;resize:vertical;background:transparent;color:inherit"></textarea>
                                   <hr style="margin:18px 0">
                                   <button id="his-progress-vitals-fetch" type="button" style="padding:9px 16px;border-radius:6px;background:#4f46e5;color:white;font-weight:600">擷取生命徵象 / Vital signs</button>
                                   <p id="his-progress-vitals-status" role="status" aria-live="polite">讀取「生」目前顯示區間的生命徵象、I/O、處方與給藥註記。僅供核對。</p>
@@ -4836,7 +4856,7 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
 
                             with gr.Tab("Discharge Note"):
                                 discharge_import_btn = gr.Button("Import latest Progress Note / 自動帶入", elem_id="his-discharge-import", variant="secondary")
-                                gr.HTML('<div id="his-discharge-client-status" role="status" aria-live="polite">由 Portal 最新病程帶入日期及原文（請核對實際出院日期）；需 Connector V0.8.13。</div>')
+                                gr.HTML('<div id="his-discharge-client-status" role="status" aria-live="polite">由 Portal 最新病程帶入日期及原文（請核對實際出院日期）；需 Connector V0.8.14。</div>')
                                 discharge_weekly = gr.Textbox(label="All weekly summaries (optional)", lines=15, elem_classes=["clinical-autosave-field"])
                                 discharge_events = gr.Textbox(label="Final week events & timeline", lines=10, elem_id="his-discharge-events", elem_classes=["clinical-autosave-field"])
                                 discharge_date_box = gr.Textbox(label="Discharge Date（YYYY/MM/DD）", lines=1, elem_id="his-discharge-date", elem_classes=["clinical-autosave-field"])
@@ -4992,7 +5012,7 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
 
     create_event = create_case_btn.click(
         guarded(create_case, workspace=True, soft_fail=59, error_index=8),
-        inputs=[browser_session, user_state, workspace_user_state, new_mrn, new_name, new_age, new_sex, status_filter, case_search],
+        inputs=[browser_session, user_state, workspace_user_state, new_mrn, new_name, new_age, new_sex, status_filter, case_search, ward_hint],
         outputs=[case_selector, case_list_preview, selected_case_id, case_summary, new_mrn, new_name, new_age, new_sex, case_status_message,
             status_filter, case_search, his_receipt,
             chief1, purpose1, history1, outpatient1, emergency1, consult1, labs1, treatment1, timeline1, output1,
@@ -5004,7 +5024,7 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
     )
     create_event.success(fn=None, inputs=None, outputs=None, js="""() => { if(document.getElementById('his-case-status')?.textContent.includes('已建立新 case：')) window.dispatchEvent(new CustomEvent('clinical-his-case-created')); }""", queue=False)
     import_his_btn.click(fn=None, inputs=None, outputs=None, js="""() => { const el = document.getElementById('his-connector-client-status'); if(el) el.textContent = '已發出查詢要求，需安裝相容 Connector。'; window.dispatchEvent(new CustomEvent('clinical-his-import-patient')); }""", queue=False)
-    import_records_btn.click(fn=None, inputs=None, outputs=None, js="""() => { const el=document.getElementById('his-refresh-client-status'); if(el) el.textContent='未收到 Connector 操作；請確認已更新至 V0.8.13 並重新整理頁面。'; window.dispatchEvent(new CustomEvent('clinical-his-import-records')); }""", queue=False)
+    import_records_btn.click(fn=None, inputs=None, outputs=None, js="""() => { const el=document.getElementById('his-refresh-client-status'); if(el) el.textContent='未收到 Connector 操作；請確認已更新至 V0.8.14 並重新整理頁面。'; window.dispatchEvent(new CustomEvent('clinical-his-import-records')); }""", queue=False)
 
     his_apply_event = his_apply_btn.click(
         guarded(apply_his_records, workspace=True, soft_fail=20, error_index=17),
@@ -5157,7 +5177,7 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
     )
     weekly_clear.click(lambda: empty_weekly(), outputs=[weekly_week_range, weekly_assessment, weekly_lab, weekly_exam, weekly_prev, weekly_out])
 
-    discharge_import_btn.click(fn=None, inputs=None, outputs=None, js="""() => { const el=document.getElementById('his-discharge-client-status'); if(el) el.textContent='未偵測到支援此功能的 Connector，請更新至 V0.8.13 並重新整理 Workspace。'; return []; }""", queue=False)
+    discharge_import_btn.click(fn=None, inputs=None, outputs=None, js="""() => { const el=document.getElementById('his-discharge-client-status'); if(el) el.textContent='未偵測到支援此功能的 Connector，請更新至 V0.8.14 並重新整理 Workspace。'; return []; }""", queue=False)
     discharge_copy.click(copy_weekly_to_discharge, inputs=[weekly_out], outputs=[discharge_weekly])
     discharge_btn.click(
         guarded(discharge_note, workspace=True, soft_fail=3),
