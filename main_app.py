@@ -3469,7 +3469,7 @@ def render_labs(data, admission_date):
 CXR_DRAFT_BODY = 'Normal cardiac size. No definite mass or patchy lesion of the lung. No bone lesion was noted.'
 
 
-def actual_imaging_reports(data):
+def actual_imaging_reports(data, include_pending=False):
     reports=data.get('imaging',[])
     if not isinstance(reports,list): raise ValueError('imaging must be list')
     result=[]
@@ -3480,21 +3480,25 @@ def actual_imaging_reports(data):
         if re.fullmatch(r'\d{1,2}:\d{2}(?::\d{2})?', date): date=''
         body=image_date_only(body)
         if not re.search(r'\d{1,4}[-/]\d{1,2}|\d{1,2}:\d{2}|\d{4}年', date): date=''
-        if not name or not body or re.fullmatch(r'(?:no (?:actual )?report(?: available)?|not (?:available|documented|performed)|unknown|pending(?: report)?|n/?a|無報告|無資料)[.\s]*',body,re.I): continue
+        if not name or re.fullmatch(r'(?:not performed|cancelled|canceled|未執行|取消)[.\s]*',body,re.I): continue
+        if not body or re.fullmatch(r'(?:no (?:actual )?report(?: available)?|not (?:available|documented)|unknown|pending(?: report)?|n/?a|無報告|無資料|待判讀|未發報告)[.\s]*',body,re.I):
+            if not include_pending: continue
+            body='pending'
         result.append((name,date,body))
     return result
 
 
 def render_imaging(data, admission_date):
-    reports=actual_imaging_reports(data)
+    reports=actual_imaging_reports(data, include_pending=True)
     lines=[]
     current_cxr=False
     for name,date,body in reports:
-        lines.append(f'{name}'+(f'({date})' if date else '')+f':\n{body}')
-        is_cxr=bool(re.search(r'\bCXR\b|\bchest[\s-]+(?:x[\s-]*ray|radiograph)',name,re.I))
+        is_cxr=bool(re.search(r'\bCXR\b|\bchest(?:[\s-]+(?:x[\s-]*ray|radiograph)|\s*:?\s+(?:PA|AP)\b)',name,re.I))
         report_day=explicit_admission_date(re.split(r'[ T]',date,1)[0])
         if is_cxr and admission_date and report_day==admission_date:
+            if body=='pending': continue
             current_cxr=True
+        lines.append(f'{name}'+(f'({date})' if date else '')+f':\n{body}')
     if not current_cxr:
         lines.insert(0, 'Chest X-ray('+(admission_date or '202//')+'):\n'+CXR_DRAFT_BODY)
     return '\n\n'.join(lines)
@@ -3685,7 +3689,7 @@ Return the following keys, even if empty:
 - ros: object keyed by EXACT ROS item from supplied list. Values {"text":"short explanation", "source":"current"|"OPD"|"ER"|"consult"|"previous admission"|"history", "date":"documented date/time or empty"}. Include only documented relevant positive symptoms or findings (recent OPD/ER/consult acceptable with attribution; not resolved historic symptoms). Do not list negatives. Do not use a diagnosis alone as a positive symptom unless template specifically names that condition and documented as present.
 - pe: object keyed by exact PE slot ID. Values same sourced object. text replaces ONLY that slot, retaining its label and wording style, e.g. 'Muscle power: UE 5/5; LE 4/3'. Source current ONLY from confirmed dedicated PE. Recent OPD/ER/consult findings may be included with source/date; never make them current. If no documentation for slot, omit key. Use reserved key "other" (array of sourced findings) for findings with no matching anatomical slot, including spinal or musculoskeletal examination, tenderness, numbness and straight-leg raise; Python inserts them at the very start of PE. NEVER put unrelated findings under Genitalia. Genitalia is only for actual genital examination. For all PE slots, omit unchanged routine normal findings (including those in OPD/ER); for neurological slots preserve the original normal wording (clear and oriented, GCS E4M6V5, full power, steady gait). Only supply a genuine documented difference from the template. Do not replace a normal template with unknown/not documented. When replacing a fragment containing multiple facts, include only documented facts; no assumed normal findings. No default values. If an abnormal finding has no suitable slot, include it within the closest relevant slot, not a new key.
 - hospital_diagnoses: map exact supplied 'YYYY/MM/DD|YYYY/MM/DD' keys to main documented diagnosis for that hospitalization. Do not infer dates or diagnoses. current_admission_diagnosis: documented main diagnosis for this admission, only from confirmed diagnosis list.
-- imaging: array of {name,date,text}, actual reports only, preserve actual report calendar date (YYYY/MM/DD, no clock time; empty if unknown), not inferred admission date; no default normal result. Include relevant recent imaging reports.
+- imaging: array of {name,date,text}. Include relevant recent imaging reports and each documented imaging examination without an available result (text "pending", including CXR). Preserve the report date or, for pending studies, the documented examination date (YYYY/MM/DD, empty if unknown). Never infer a date, result or completion from a plan or order. Exclude cancelled and unperformed tests. Never use pending studies as findings in narrative or objective_image.
 - labs: object keyed by exact lab labels supplied. Each value {"value":"numeric text", "unit":"original unit", "date":"YYYY/MM/DD or empty", "current_admission":true, "explicit_current":true/false}. ONLY actual current-admission results; no old or preadmission results, no normal guesses, no inferred units, no placeholders. If no date use only explicit clinician attribution to this admission (explicit_current:true). Dates must not precede admission. Use most recent result for each item. Ca means total calcium, not ionized; do not mix. Only use the supplied LAB_KEYS for the structured Lab section. Return extra_labs as [] (compatibility field).
 - objective_pe: array of short strings, one concise key finding per item. Prefer confirmed current PE, include only relevant prior abnormal findings with source and date/time if known. For findings on the admission calendar day, omit date/time but keep source if not current. Omit all standalone routine normal findings: normal BP, normal TPR, regular cardiac rhythm, normal gait/power, normal heart/lung exam, unremarkable ER results, etc. Retain relevant abnormal findings and only specific negatives essential to clinical reasoning. Do not include missing-data statements. If no relevant findings, return []. No normal template assumptions. No narrative paragraphs.
 - objective_pe_normal: boolean; true ONLY when the dedicated current-admission PE explicitly documents a grossly normal examination as a whole (not merely normal vital signs or a single normal system) with no documented abnormalities. False if not documented or any abnormal finding. Never infer normal from the editable template or missing data.
@@ -4313,6 +4317,9 @@ RETRIEVAL_GROUPS = (
     ("檢查 LAB", "exam", ("Lab", "Imaging", "EKG", "Pathology", "Endoscopy", "Others")),
 )
 RETRIEVAL_CSS = """
+#clinical-workspace-panel textarea:not([readonly]):not(:disabled) {
+  overflow-y:auto!important; max-height:65vh; resize:vertical!important; touch-action:auto; user-select:text;
+}
 /* Hidden local event trigger, no additional public API or client-side patient storage. */
 #clinical-idle-save-trigger {position:absolute!important;width:1px!important;height:1px!important;min-width:0!important;min-height:0!important;overflow:hidden!important;clip-path:inset(50%);padding:0!important;margin:0!important;border:0!important;}
 /* The DOM transport stays mounted for the authorized Connector; not a user-facing JSON form. */
@@ -4738,7 +4745,7 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
             register_status = gr.Markdown("")
 
     with gr.Column(visible=False, elem_id="clinical-workspace-panel") as app_panel:
-        gr.Markdown("# Clinical AI Workspace v9.7.22", elem_id="clinical-workspace-top")
+        gr.Markdown("# Clinical AI Workspace v9.7.23", elem_id="clinical-workspace-top")
         retrieval_bridge = gr.HTML(retrieval_marker(None))
         autosave_receipt = gr.Textbox(value="", visible=False, interactive=False)
         autosave_btn = gr.Button("Idle Save", elem_id="clinical-idle-save-trigger")
@@ -4809,7 +4816,7 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
                             <p id="his-monitor-import" role="status"></p>
                             <button type="button" id="his-monitor-preview" disabled>開啟 Connector Preview</button>
                             <button type="button" id="his-monitor-debug" aria-expanded="false">進階除錯</button>
-                            <p>建立 Case 不啟動擷取。按「擷取病歷」後，無錯誤或待核對項目才自動匯入空白 Admission 欄位；重新擷取也會獨立保存。有缺漏先檢查 Preview 再手動匯入。身分或權限疑慮仍停止匯入。進度與錯誤僅於本機同步。</p>
+                            <p>建立 Case 不啟動擷取。無錯誤或待核對項目才自動匯入空白 Admission 欄位。有缺漏可在此核對後匯入，或開啟 Preview 查看原文。身分或權限疑慮仍停止匯入。</p>
                         </section>""")
                         with gr.Row():
                             saved_refresh_confirm = gr.Checkbox(value=False, label="我已核對目前病人、最新擷取資料及院方核准的資料處理環境。")
