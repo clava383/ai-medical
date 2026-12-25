@@ -2535,7 +2535,7 @@ def apply_his_records(username, case_id, raw_payload, *visible_fields, from_save
         raise gr.Error("病歷匯入格式不符。")
     records = payload.get("records")
     keys = ("history_text", "outpatient_notes", "emergency_notes", "consult_notes", "labs", "treatment_records")
-    allowed = set(keys) | {"admission_date", "er_admission_chief"}
+    allowed = set(keys) | {"admission_date", "er_admission_chief", "extra_data", "handoff_day"}
     if not isinstance(records, dict) or not records or set(records) - allowed or any(not isinstance(v, str) for v in records.values()):
         raise gr.Error("病歷匯入欄位不符。")
     # The prefix length avoids duplicating a large prior admission in the payload.
@@ -2547,7 +2547,7 @@ def apply_his_records(username, case_id, raw_payload, *visible_fields, from_save
     if latest and (not re.match(r"^=== Admission \d{4}-\d{2}-\d{2} → \d{4}-\d{2}-\d{2} ===\n", latest) or
                    "\n\n=== Admission " in latest or (n < len(history) and not history[n:].startswith("\n\n=== Admission "))):
         raise gr.Error("最新住院病摘與 Known History 不符。")
-    if len(visible_fields) not in (2 * len(keys) + 2, 2 * len(keys) + 4):
+    if len(visible_fields) not in (2 * len(keys) + 2, 2 * len(keys) + 4, 2 * len(keys) + 5):
         raise gr.Error("表單版本不符。")
     if not any(v.strip() for v in records.values()):
         raise gr.Error("沒有可匯入的病歷內容。")
@@ -2592,6 +2592,23 @@ def apply_his_records(username, case_id, raw_payload, *visible_fields, from_save
         for k, val in records.items():
             val = val.strip()
             if not val:
+                continue
+            if k == "handoff_day":
+                continue
+            if k == "extra_data":
+                day = explicit_admission_date(records.get("handoff_day", ""))
+                dates = [s2.get("admission_date"), merged[12], records.get("admission_date")]
+                if (len(merged) != 17 or not day or not any(dates)
+                        or any(explicit_admission_date(d) != day for d in dates if d)):
+                    skipped.append("護理交班病史（入院日未核對）")
+                    continue
+                if any(str(x or "").strip() not in ("", val) for x in (s2.get(k), merged[16])):
+                    skipped.append("額外病史（保留已有內容）")
+                    continue
+                s2[k] = merged[16] = val
+                applied.append("額外病史（住院護理交班）")
+                admission_fields.add(k)
+                stage2_fields.add(k)
                 continue
             if k == "er_admission_chief" or (refresh and k == "admission_date"):
                 # A later refresh must not change the original admission date or CC.
@@ -3828,7 +3845,7 @@ def stage1_auto_copy(stage1_values, previous_stage1, current_stage2, checklist, 
 
 def generation_stamp(prompt, request, *values):
     # Only fingerprints are retained. Changing the prompt, model or edited output invalidates reuse.
-    fields=('v9.7.32',os.environ.get('OPENAI_MODEL','gpt-6.2-sol'),
+    fields=('v9.7.33',os.environ.get('OPENAI_MODEL','gpt-6.2-sol'),
             os.environ.get('OPENAI_REASONING_EFFORT','medium'),prompt,request,*values)
     digest=hashlib.sha256()
     for value in fields:
@@ -5269,7 +5286,7 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
             register_status = gr.Markdown("")
 
     with gr.Column(visible=False, elem_id="clinical-workspace-panel") as app_panel:
-        gr.Markdown("# Clinical AI Workspace v9.7.32", elem_id="clinical-workspace-top")
+        gr.Markdown("# Clinical AI Workspace v9.7.33", elem_id="clinical-workspace-top")
         retrieval_bridge = gr.HTML(retrieval_marker(None))
         autosave_receipt = gr.Textbox(value="", visible=False, interactive=False)
         autosave_btn = gr.Button("Idle Save", elem_id="clinical-idle-save-trigger")
@@ -5652,23 +5669,23 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
     import_records_btn.click(fn=None, inputs=None, outputs=None, js="""() => { const el=document.getElementById('his-refresh-client-status'); if(el) el.textContent='未收到 Connector 操作；請確認已更新至 V0.8.15 並重新整理頁面。'; window.dispatchEvent(new CustomEvent('clinical-his-import-records')); }""", queue=False)
 
     his_apply_event = his_apply_btn.click(
-        guarded(apply_his_records, workspace=True, soft_fail=20, error_index=17),
+        guarded(apply_his_records, workspace=True, soft_fail=21, error_index=18),
         inputs=[browser_session, user_state, workspace_user_state, selected_case_id, his_payload,
             history1, outpatient1, emergency1, consult1, labs1, treatment1,
-            history2, outpatient2, emergency2, consult2, labs2, treatment2, admission_date2, diagnosis2, chief1, chief2],
+            history2, outpatient2, emergency2, consult2, labs2, treatment2, admission_date2, diagnosis2, chief1, chief2, extra2],
         outputs=[history1, outpatient1, emergency1, consult1, labs1, treatment1,
-            history2, outpatient2, emergency2, consult2, labs2, treatment2, admission_date2, diagnosis2, chief1, chief2,
+            history2, outpatient2, emergency2, consult2, labs2, treatment2, admission_date2, diagnosis2, chief1, chief2, extra2,
             case_summary, his_import_status, his_payload, session_status],
     )
     his_apply_event.success(fn=lambda status: (False, gr.update(interactive=False)) if (status or "").startswith("Portal Import Status｜已匯入：") else (gr.skip(), gr.skip()), inputs=[his_import_status], outputs=[saved_refresh_confirm, saved_refresh_apply], queue=False)
     saved_refresh_confirm.change(fn=lambda checked: gr.update(interactive=bool(checked)), inputs=[saved_refresh_confirm], outputs=[saved_refresh_apply], queue=False)
     saved_refresh_apply.click(
-        guarded(apply_saved_portal_refresh, workspace=True, soft_fail=20, error_index=17),
+        guarded(apply_saved_portal_refresh, workspace=True, soft_fail=21, error_index=18),
         inputs=[browser_session, user_state, workspace_user_state, selected_case_id, saved_refresh_confirm, case_summary,
             history1, outpatient1, emergency1, consult1, labs1, treatment1,
-            history2, outpatient2, emergency2, consult2, labs2, treatment2, admission_date2, diagnosis2, chief1, chief2],
+            history2, outpatient2, emergency2, consult2, labs2, treatment2, admission_date2, diagnosis2, chief1, chief2, extra2],
         outputs=[history1, outpatient1, emergency1, consult1, labs1, treatment1,
-            history2, outpatient2, emergency2, consult2, labs2, treatment2, admission_date2, diagnosis2, chief1, chief2,
+            history2, outpatient2, emergency2, consult2, labs2, treatment2, admission_date2, diagnosis2, chief1, chief2, extra2,
             case_summary, his_import_status, saved_refresh_confirm, session_status],
     )
     selected_case_id.change(fn=lambda: (False, gr.update(interactive=False)), inputs=[], outputs=[saved_refresh_confirm, saved_refresh_apply], queue=False)
