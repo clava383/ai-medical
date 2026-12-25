@@ -2708,7 +2708,35 @@ def apply_his_records(username, case_id, raw_payload, *visible_fields, from_save
     msg = "Portal Import Status｜已匯入：" + (", ".join(applied) or "無") + "｜略過：" + (", ".join(skipped) or "無") + ("｜部分擷取，請核對缺漏" if payload.get("partial") else "")
     if refresh and not admission_fields:
         msg += "｜Admission 沒有可補入的空白欄位"
+    incoming = records.get("emergency_notes", "").strip()
+    if incoming or records.get("consult_notes"):
+        count = len(re.findall(r"(?m)^=== ER \d{4}-\d\d-\d\d ===$", incoming))
+        def er_status(index):
+            value = str(merged[index] or "").strip()
+            return "空白" if not value else "已帶入" if value == incoming else "保留原文"
+        msg += f"｜收到急診 {count} 筆，第一階段{er_status(2)}、第二階段{er_status(8)}"
     return (*merged, patient_summary_md(updated), msg, "")
+
+
+def recover_er_fields(username, case_id, summary, first, second):
+    # Only fill the two empty editors. Never rerun the whole import or replace manual text.
+    case = require_case(username, case_id)
+    snap = case.get("portal_refresh") or {}
+    lines = (summary or "").splitlines()
+    if (not HIS_RECORD_IMPORT_ENABLED or case.get("status") != "active" or not case.get("mrn")
+            or f"- **Case ID:** {case_id}" not in lines
+            or f"- **病歷號 MRN:** {case['mrn']}" not in lines):
+        raise gr.Error("病例未確認，請重新載入。")
+    stamp = snap.get("retrieved_at")
+    if stamp and f"- **最近重新擷取:** {stamp}" + ("（部分擷取，需核對）" if snap.get("partial") else "") not in lines:
+        raise gr.Error("擷取時間已變更，請重新載入。")
+    text = (snap.get("records") or {}).get("emergency_notes", "").strip()
+    if not text and not stamp:
+        text = case["admission"]["stage1"].get("emergency_notes", "").strip()
+    if not text:
+        raise gr.Error("此病例沒有已匯入的急診原文，請先核對並匯入 Connector 擷取結果。")
+    return (*(gr.skip() if (value or "").strip() else text for value in (first, second)),
+            "僅補入空白急診欄。請核對後儲存，儲存將取代該欄之前的版本。")
 
 
 def apply_saved_portal_refresh(username, case_id, confirmed, summary, *visible_fields):
@@ -3300,7 +3328,8 @@ LAB_KEYS = set(k for group in LAB_GROUPS for k in group)
 SECTION_HEADERS = {
     'Chief Complaint': 'Chief complaint:', 'Patient History': '病史(Patient History)',
     'Review of Systems': '系統性回顧(Review of Systems)', 'Physical Examination': '身體診察(Physical Examination)',
-    'Imaging Report': '影像報告(Imaging Report)', 'Tentative Diagnosis': '臆斷(Tentative Diagnosis)',
+    'Imaging Report': '影像報告(Imaging Report)', 'Pathology Report': '病理報告(Pathology Report)',
+    'Tentative Diagnosis': '臆斷(Tentative Diagnosis)',
     'Medical Needs and Care Plan': '醫療需求與治療計畫(Medical Needs and Care Plan)',
 }
 
@@ -3308,7 +3337,7 @@ SECTION_HEADERS = {
 def admission_sections_from_text(text):
     hits = [(name, re.search(r'^'+re.escape(header)+r'\s*$', text or '', re.M)) for name, header in SECTION_HEADERS.items()]
     hits = [(name, m) for name, m in hits if m]
-    if len(hits) != len(SECTION_HEADERS) or any(a[1].start() >= b[1].start() for a,b in zip(hits,hits[1:])): return {}
+    if set(SECTION_HEADERS).difference(name for name,_ in hits) - {'Pathology Report'} or any(a[1].start() >= b[1].start() for a,b in zip(hits,hits[1:])): return {}
     return {name: text[m.start():(hits[i+1][1].start() if i+1<len(hits) else len(text))].strip() for i,(name,m) in enumerate(hits)}
 
 
@@ -3599,6 +3628,24 @@ def actual_imaging_reports(data, include_pending=False):
     return result
 
 
+def admission_pathology(labs):
+    # Connector serializes each specimen as a separate Pathology / Received block.
+    source = (labs or '').replace('\r\n', '\n')
+    reports = []
+    for block in re.finditer(r'(?ms)^\[Pathology\][ \t]*\n(.*?)(?=^\[(?:LAB|Culture / Antibiotic susceptibility|Imaging|PDF report \(automatic / manual copy\))\][ \t]*$|\Z)', source):
+        text = block.group(1).strip()
+        items = re.split(r'(?m)^(?:\d{4}-\d{2}-\d{2}\n)?Pathology\n(?=Received:)', text)
+        for item in items:
+            item = item.strip()
+            if not item:
+                continue
+            meta, sep, result = item.partition('\nReport:\n')
+            if sep and result.strip() in ('', '（尚無報告文字）'):
+                item = meta + '\nReport:\nnil'
+            reports.append(item)
+    return '\n\n'.join(reports) or 'nil'
+
+
 def render_imaging(data, admission_date):
     reports=actual_imaging_reports(data, include_pending=True)
     lines=[]
@@ -3743,7 +3790,7 @@ def image_narrative_dates(text):
     return ''.join(image_date_only(p) if re.search(imaging, p, re.I) else p for p in parts)
 
 
-def render_final_admission(data, case, chief, purpose, diagnosis, admission_date, stays, confirmed_pe=False):
+def render_final_admission(data, case, chief, purpose, diagnosis, admission_date, stays, confirmed_pe=False, source_labs=''):
     if not isinstance(data,dict): raise ValueError('invalid final JSON')
     for key in ('narrative','history','ros','pe','hospital_diagnoses','imaging','labs','extra_labs','objective_pe','objective_image','plans'):
         if key not in data: raise ValueError('missing '+key)
@@ -3786,7 +3833,7 @@ def render_final_admission(data, case, chief, purpose, diagnosis, admission_date
         plan_parts.append(h+'\n'+bullets)
     plan='\n\n'.join(plan_parts)
     care='【Subjective】\n'+(chief or '')+'\n\n【Objective】\n'+objective+'\n\n【Assessment】\n'+dx+'\n\n【Plan】\n'+plan+'\n\nTreatment goal: Complete the treatment without major complication'
-    bodies=["Informant: Patient and EMR\n"+(chief or ''), '【Present illness】\n'+pi, ros, pe, render_imaging(data,admission_date), dx, care]
+    bodies=["Informant: Patient and EMR\n"+(chief or ''), '【Present illness】\n'+pi, ros, pe, render_imaging(data,admission_date), admission_pathology(source_labs), dx, care]
     sections={name:header+'\n'+omit_author_credit(body) for (name,header),body in zip(SECTION_HEADERS.items(),bodies)}
     return '\n\n'.join(sections.values()), sections
 
@@ -3849,7 +3896,7 @@ def stage1_auto_copy(stage1_values, previous_stage1, current_stage2, checklist, 
 
 def generation_stamp(prompt, request, *values):
     # Only fingerprints are retained. Changing the prompt, model or edited output invalidates reuse.
-    fields=('v9.7.35',os.environ.get('OPENAI_MODEL','gpt-6.2-sol'),
+    fields=('v9.7.36',os.environ.get('OPENAI_MODEL','gpt-6.2-sol'),
             os.environ.get('OPENAI_REASONING_EFFORT','medium'),prompt,request,*values)
     digest=hashlib.sha256()
     for value in fields:
@@ -4076,7 +4123,7 @@ Manual diagnosis seed / editable diagnosis:
         if not isinstance(structured, dict): raise ValueError("final JSON must be object")
         if confirmed_pe and re.fullmatch(r"\s*(?:(?:physical examination|PE)\s*[:：=]?\s*)?(?:grossly normal|normal|unremarkable|within normal limits)[.\s]*", confirmed_pe, re.I):
             structured["objective_pe_normal"] = True
-        result, sections = render_final_admission(structured, case, chief_complaint or "", admission_purpose or "", diagnosis_text, forced_admission_date, stays, bool(confirmed_pe))
+        result, sections = render_final_admission(structured, case, chief_complaint or "", admission_purpose or "", diagnosis_text, forced_admission_date, stays, bool(confirmed_pe), labs)
     except (ValueError, TypeError, KeyError) as exc:
         raise gr.Error("Final Admission 結構格式不完整，未覆蓋既有輸出。請重試。") from exc
 
@@ -5236,8 +5283,9 @@ WORKSPACE_CONTROLS_JS = r"""() => {
 }"""
 
 ADMISSION_SECTION_JS = r"""(text, name) => {
-    const headers = [["Chief Complaint", "Chief complaint:"], ["Patient History", "病史(Patient History)"], ["Review of Systems", "系統性回顧(Review of Systems)"], ["Physical Examination", "身體診察(Physical Examination)"], ["Imaging Report", "影像報告(Imaging Report)"], ["Tentative Diagnosis", "臆斷(Tentative Diagnosis)"], ["Medical Needs and Care Plan", "醫療需求與治療計畫(Medical Needs and Care Plan)"]];
+    const headers = [["Chief Complaint", "Chief complaint:"], ["Patient History", "病史(Patient History)"], ["Review of Systems", "系統性回顧(Review of Systems)"], ["Physical Examination", "身體診察(Physical Examination)"], ["Imaging Report", "影像報告(Imaging Report)"], ["Pathology Report", "病理報告(Pathology Report)"], ["Tentative Diagnosis", "臆斷(Tentative Diagnosis)"], ["Medical Needs and Care Plan", "醫療需求與治療計畫(Medical Needs and Care Plan)"]];
     const lines = String(text || '').split(/\r?\n/);
+    if (!lines.some(line=>line.trim()==='病理報告(Pathology Report)')) headers.splice(5,1);
     const indices = headers.map(([key,header]) => lines.findIndex(line => line.trim() === header));
     if (indices.some((x,i)=>x<0 || (i && x<=indices[i-1]))) return [''];
     const i = headers.findIndex(([key])=>key===name);
@@ -5290,7 +5338,7 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
             register_status = gr.Markdown("")
 
     with gr.Column(visible=False, elem_id="clinical-workspace-panel") as app_panel:
-        gr.Markdown("# Clinical AI Workspace v9.7.35", elem_id="clinical-workspace-top")
+        gr.Markdown("# Clinical AI Workspace v9.7.36", elem_id="clinical-workspace-top")
         retrieval_bridge = gr.HTML(retrieval_marker(None))
         autosave_receipt = gr.Textbox(value="", visible=False, interactive=False)
         autosave_btn = gr.Button("Idle Save", elem_id="clinical-idle-save-trigger")
@@ -5381,6 +5429,8 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
                                 history1 = gr.Textbox(label="Known History / Previous Admission Records（上次住院/過去資料，中英皆可）", lines=10, elem_id="his-stage1-history", elem_classes=["clinical-autosave-field"])
                                 outpatient1 = gr.Textbox(label="Outpatient Notes / OPD Record（門診紀錄：請含日期與門診醫師）", lines=6, elem_id="his-stage1-opd", elem_classes=["clinical-autosave-field"])
                                 emergency1 = gr.Textbox(label="Emergency Notes / ER Record（急診紀錄）", lines=6, elem_id="his-stage1-er", elem_classes=["clinical-autosave-field"])
+                                recover_er = gr.Button("從本病例最新已匯入資料補回空白急診欄", size="sm")
+                                recover_status = gr.Markdown("")
                                 consult1 = gr.Textbox(label="Consultation Notes / Consult Record（照會紀錄：請含時間與科別）", lines=6, elem_id="his-stage1-consult", elem_classes=["clinical-autosave-field"])
                                 labs1 = gr.Textbox(label="Labs / Imaging (brief)", lines=5, elem_id="his-stage1-labs", elem_classes=["clinical-autosave-field"])
                                 treatment1 = gr.Textbox(label="Surgical / Treatment Records（手術／導管／化療／放療）", lines=6, elem_id="his-stage1-treatment", elem_classes=["clinical-autosave-field"])
@@ -5421,7 +5471,7 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
                                 gr.Markdown("⚠️ Admission PE 中實際修改的片段前方以 `***` 標示，便於人工核對；其餘正文不加標記。未提供的病史、ROS、PE 預設文字僅為可編輯範本，並非已確認的臨床事實；請在複製前依實際問診及檢查修正。影像區的預設正常 CXR 及 unknown (病人自述 日期) 為待人工核對的編輯範本，非實際報告或已完成問診；請修改或刪除後再複製至正式病歷。")
                                 output2 = gr.Textbox(elem_id="his-final-note",label="Final Admission Note（可編輯）", lines=30, **copy_textbox_options(), elem_classes=["clinical-autosave-field"])
                                 if HIS_RECORD_IMPORT_ENABLED:
-                                    gr.HTML('<button type="button" id="reverse-admission" style="background:#076b68;color:white;padding:10px 16px;border-radius:8px;font-weight:bold">核對並填入「入」草稿</button> <span role="status" id="reverse-admission-status">需 Connector v0.9.0，填入後請人工核對及儲存。</span>')
+                                    gr.HTML('<button type="button" id="reverse-admission-091" style="background:#076b68;color:white;padding:10px 16px;border-radius:8px;font-weight:bold">核對並填入「入」草稿</button> <span role="status" id="reverse-admission-status">需 Connector v0.9.1，填入後請人工核對及儲存。</span>')
                                 with gr.Accordion("分段複製 / Copy by section", open=False):
                                     admission_copy_section = gr.Dropdown(choices=list(SECTION_HEADERS), value="Patient History", label="區段")
                                     admission_copy_text = gr.Textbox(label="區段文字（從目前完整草稿同步，請先核對）", lines=12, interactive=False, **copy_textbox_options())
@@ -5674,6 +5724,9 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
     import_his_btn.click(fn=None, inputs=None, outputs=None, js="""() => { const el = document.getElementById('his-connector-client-status'); if(el) el.textContent = '已發出查詢要求，需安裝相容 Connector。'; window.dispatchEvent(new CustomEvent('clinical-his-import-patient')); }""", queue=False)
     import_records_btn.click(fn=None, inputs=None, outputs=None, js="""() => { const el=document.getElementById('his-refresh-client-status'); if(el) el.textContent='未收到 Connector 操作；請確認已更新至 V0.8.15 並重新整理頁面。'; window.dispatchEvent(new CustomEvent('clinical-his-import-records')); }""", queue=False)
 
+    recover_er.click(guarded(recover_er_fields, workspace=True, soft_fail=4, error_index=2),
+        inputs=[browser_session, user_state, workspace_user_state, selected_case_id, case_summary, emergency1, emergency2],
+        outputs=[emergency1, emergency2, recover_status, session_status])
     his_apply_event = his_apply_btn.click(
         guarded(apply_his_records, workspace=True, soft_fail=21, error_index=18),
         inputs=[browser_session, user_state, workspace_user_state, selected_case_id, his_payload,
