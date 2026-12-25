@@ -3849,7 +3849,7 @@ def stage1_auto_copy(stage1_values, previous_stage1, current_stage2, checklist, 
 
 def generation_stamp(prompt, request, *values):
     # Only fingerprints are retained. Changing the prompt, model or edited output invalidates reuse.
-    fields=('v9.7.34',os.environ.get('OPENAI_MODEL','gpt-6.2-sol'),
+    fields=('v9.7.35',os.environ.get('OPENAI_MODEL','gpt-6.2-sol'),
             os.environ.get('OPENAI_REASONING_EFFORT','medium'),prompt,request,*values)
     digest=hashlib.sha256()
     for value in fields:
@@ -5290,7 +5290,7 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
             register_status = gr.Markdown("")
 
     with gr.Column(visible=False, elem_id="clinical-workspace-panel") as app_panel:
-        gr.Markdown("# Clinical AI Workspace v9.7.34", elem_id="clinical-workspace-top")
+        gr.Markdown("# Clinical AI Workspace v9.7.35", elem_id="clinical-workspace-top")
         retrieval_bridge = gr.HTML(retrieval_marker(None))
         autosave_receipt = gr.Textbox(value="", visible=False, interactive=False)
         autosave_btn = gr.Button("Idle Save", elem_id="clinical-idle-save-trigger")
@@ -5420,6 +5420,8 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
 
                                 gr.Markdown("⚠️ Admission PE 中實際修改的片段前方以 `***` 標示，便於人工核對；其餘正文不加標記。未提供的病史、ROS、PE 預設文字僅為可編輯範本，並非已確認的臨床事實；請在複製前依實際問診及檢查修正。影像區的預設正常 CXR 及 unknown (病人自述 日期) 為待人工核對的編輯範本，非實際報告或已完成問診；請修改或刪除後再複製至正式病歷。")
                                 output2 = gr.Textbox(elem_id="his-final-note",label="Final Admission Note（可編輯）", lines=30, **copy_textbox_options(), elem_classes=["clinical-autosave-field"])
+                                if HIS_RECORD_IMPORT_ENABLED:
+                                    gr.HTML('<button type="button" id="reverse-admission" style="background:#076b68;color:white;padding:10px 16px;border-radius:8px;font-weight:bold">核對並填入「入」草稿</button> <span role="status" id="reverse-admission-status">需 Connector v0.9.0，填入後請人工核對及儲存。</span>')
                                 with gr.Accordion("分段複製 / Copy by section", open=False):
                                     admission_copy_section = gr.Dropdown(choices=list(SECTION_HEADERS), value="Patient History", label="區段")
                                     admission_copy_text = gr.Textbox(label="區段文字（從目前完整草稿同步，請先核對）", lines=12, interactive=False, **copy_textbox_options())
