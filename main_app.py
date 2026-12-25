@@ -2589,17 +2589,28 @@ def apply_his_records(username, case_id, raw_payload, *visible_fields, from_save
                 c.setdefault("his_import_log", []).append({"time": now_iso(), "source": "HIS Connector Refresh", "fields": list(records)})
                 c["his_import_log"] = c["his_import_log"][-50:]
         s1, s2 = c["admission"]["stage1"], c["admission"]["stage2"]
+        # The TPR and handoff screens both verified this stay. Older refresh
+        # snapshots may have only handoff_day. Leave the saved snapshot intact.
+        handoff_day = explicit_admission_date(records.get("handoff_day", ""))
+        incoming_day = explicit_admission_date(records.get("admission_date", ""))
+        date_inputs = [s2.get("admission_date"), merged[12], records.get("admission_date"), records.get("handoff_day")]
+        day = incoming_day or (handoff_day if records.get("extra_data", "").strip() else "")
+        consistent = bool(day) and all(explicit_admission_date(d) == day for d in date_inputs if str(d or "").strip())
+        if consistent:
+            if not str(s2.get("admission_date") or "").strip() or not str(merged[12] or "").strip():
+                s2["admission_date"] = s2.get("admission_date") or day
+                merged[12] = merged[12] or day
+                applied.append("入院日期")
+                admission_fields.add("admission_date")
+                stage2_fields.add("admission_date")
+        elif records.get("admission_date") or records.get("handoff_day"):
+            skipped.append("入院日期（來源不一致或格式有誤，請核對）")
         for k, val in records.items():
             val = val.strip()
-            if not val:
-                continue
-            if k == "handoff_day":
+            if not val or k in ("handoff_day", "admission_date", "er_admission_chief"):
                 continue
             if k == "extra_data":
-                day = explicit_admission_date(records.get("handoff_day", ""))
-                dates = [s2.get("admission_date"), merged[12], records.get("admission_date")]
-                if (len(merged) != 17 or not day or not any(dates)
-                        or any(explicit_admission_date(d) != day for d in dates if d)):
+                if len(merged) != 17 or not handoff_day or not consistent:
                     skipped.append("護理交班病史（入院日未核對）")
                     continue
                 if any(str(x or "").strip() not in ("", val) for x in (s2.get(k), merged[16])):
@@ -2610,19 +2621,8 @@ def apply_his_records(username, case_id, raw_payload, *visible_fields, from_save
                 admission_fields.add(k)
                 stage2_fields.add(k)
                 continue
-            if k == "er_admission_chief" or (refresh and k == "admission_date"):
-                # A later refresh must not change the original admission date or CC.
-                continue
-            if k == "admission_date":
-                try:
-                    datetime.strptime(val, "%Y/%m/%d")
-                except ValueError:
-                    skipped.append(k + " (日期格式不符)")
-                    continue
-                targets = [(s2, 2 * len(keys))]
-            else:
-                i = keys.index(k)
-                targets = [(s1, i), (s2, i+len(keys))]
+            i = keys.index(k)
+            targets = [(s1, i), (s2, i+len(keys))]
             if refresh or k == "emergency_notes":
                 # Independently protect the saved and visible value of each stage.
                 # A different Stage 2 value must NOT block an empty Stage 1.
@@ -2706,6 +2706,8 @@ def apply_his_records(username, case_id, raw_payload, *visible_fields, from_save
             c["his_import_log"] = c["his_import_log"][-50:]
     updated = update_case(username, case_id, mutate, skip_unchanged=from_saved_refresh)
     msg = "Portal Import Status｜已匯入：" + (", ".join(applied) or "無") + "｜略過：" + (", ".join(skipped) or "無") + ("｜部分擷取，請核對缺漏" if payload.get("partial") else "")
+    if records.get("extra_data") or records.get("admission_date"):
+        msg += "｜入院日" + ("已填" if merged[12] else "空白") + "、額外病史" + ("已填" if len(merged) == 17 and merged[16] else "空白")
     if refresh and not admission_fields:
         msg += "｜Admission 沒有可補入的空白欄位"
     incoming = records.get("emergency_notes", "").strip()
@@ -3896,7 +3898,7 @@ def stage1_auto_copy(stage1_values, previous_stage1, current_stage2, checklist, 
 
 def generation_stamp(prompt, request, *values):
     # Only fingerprints are retained. Changing the prompt, model or edited output invalidates reuse.
-    fields=('v9.7.36',os.environ.get('OPENAI_MODEL','gpt-6.2-sol'),
+    fields=('v9.7.37',os.environ.get('OPENAI_MODEL','gpt-6.2-sol'),
             os.environ.get('OPENAI_REASONING_EFFORT','medium'),prompt,request,*values)
     digest=hashlib.sha256()
     for value in fields:
@@ -5338,7 +5340,7 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
             register_status = gr.Markdown("")
 
     with gr.Column(visible=False, elem_id="clinical-workspace-panel") as app_panel:
-        gr.Markdown("# Clinical AI Workspace v9.7.36", elem_id="clinical-workspace-top")
+        gr.Markdown("# Clinical AI Workspace v9.7.37", elem_id="clinical-workspace-top")
         retrieval_bridge = gr.HTML(retrieval_marker(None))
         autosave_receipt = gr.Textbox(value="", visible=False, interactive=False)
         autosave_btn = gr.Button("Idle Save", elem_id="clinical-idle-save-trigger")
