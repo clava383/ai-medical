@@ -2623,14 +2623,18 @@ def apply_his_records(username, case_id, raw_payload, *visible_fields, from_save
             else:
                 i = keys.index(k)
                 targets = [(s1, i), (s2, i+len(keys))]
-            if refresh:
+            if refresh or k == "emergency_notes":
                 # Independently protect the saved and visible value of each stage.
                 # A different Stage 2 value must NOT block an empty Stage 1.
                 for stage, i in targets:
                     label = ("Stage 1 " if stage is s1 else "Stage 2 ") + k
                     saved, shown = str(stage.get(k) or "").strip(), str(merged[i] or "").strip()
                     if saved not in ("", val) or shown not in ("", val):
-                        skipped.append(label + " (已有不同內容)")
+                        if k == "emergency_notes":
+                            conflict = "畫面已有不同內容" if shown not in ("", val) else "已儲存不同內容，請核對病例"
+                            skipped.append(label.replace(k, "急診紀錄") + " (" + conflict + ")")
+                        else:
+                            skipped.append(label + " (已有不同內容)")
                         continue
                     if saved == val and shown == val:
                         skipped.append(label + " (已帶入)")
@@ -2654,7 +2658,7 @@ def apply_his_records(username, case_id, raw_payload, *visible_fields, from_save
             admission_fields.add(k)
         if auto_chief:
             if (explicit_admission_date(s2.get("admission_date")) == explicit_admission_date(records.get("admission_date"))
-                and "emergency_notes" in applied
+                and "emergency_notes" in admission_fields and all(str(v or "").strip() == records["emergency_notes"].strip() for v in (merged[2], merged[8]))
                 and not any(str(x or "").strip() for x in (s1.get("chief_complaint"), s2.get("chief_complaint"), merged[chief_index], merged[chief_index+1]))):
                 s1["chief_complaint"] = merged[chief_index] = auto_chief
                 s2["chief_complaint"] = merged[chief_index+1] = auto_chief
@@ -3845,7 +3849,7 @@ def stage1_auto_copy(stage1_values, previous_stage1, current_stage2, checklist, 
 
 def generation_stamp(prompt, request, *values):
     # Only fingerprints are retained. Changing the prompt, model or edited output invalidates reuse.
-    fields=('v9.7.33',os.environ.get('OPENAI_MODEL','gpt-6.2-sol'),
+    fields=('v9.7.34',os.environ.get('OPENAI_MODEL','gpt-6.2-sol'),
             os.environ.get('OPENAI_REASONING_EFFORT','medium'),prompt,request,*values)
     digest=hashlib.sha256()
     for value in fields:
@@ -5286,7 +5290,7 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
             register_status = gr.Markdown("")
 
     with gr.Column(visible=False, elem_id="clinical-workspace-panel") as app_panel:
-        gr.Markdown("# Clinical AI Workspace v9.7.33", elem_id="clinical-workspace-top")
+        gr.Markdown("# Clinical AI Workspace v9.7.34", elem_id="clinical-workspace-top")
         retrieval_bridge = gr.HTML(retrieval_marker(None))
         autosave_receipt = gr.Textbox(value="", visible=False, interactive=False)
         autosave_btn = gr.Button("Idle Save", elem_id="clinical-idle-save-trigger")
