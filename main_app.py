@@ -5174,7 +5174,7 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
             register_status = gr.Markdown("")
 
     with gr.Column(visible=False, elem_id="clinical-workspace-panel") as app_panel:
-        gr.Markdown("# Clinical AI Workspace v9.7.30", elem_id="clinical-workspace-top")
+        gr.Markdown("# Clinical AI Workspace v9.7.31", elem_id="clinical-workspace-top")
         retrieval_bridge = gr.HTML(retrieval_marker(None))
         autosave_receipt = gr.Textbox(value="", visible=False, interactive=False)
         autosave_btn = gr.Button("Idle Save", elem_id="clinical-idle-save-trigger")
@@ -5326,7 +5326,7 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
                                   <span class="clinical-date"><span id="his-progress-orders-date-display">YYYY/MM/DD</span><input id="his-progress-orders-date" type="date"></span>
                                   <button type="button" id="daily-fetch">擷取當日資料</button>
                                   <button type="button" id="daily-stop">停止並清除</button>
-                                  <p id="daily-status" role="status">請載入病例並確認入院日及診斷，需 Connector V0.8.34。</p>
+                                  <p id="daily-status" role="status">請載入病例並確認入院日及診斷，需 Connector V0.8.35。</p>
                                   <details id="daily-alerts" hidden><summary id="daily-count"></summary><div id="daily-warnings" style="white-space:pre-wrap;max-height:9em;overflow:auto"></div></details>
                                   <details><summary>核對本次生成資料</summary><pre id="daily-review" style="white-space:pre-wrap;max-height:16em;overflow:auto"></pre></details>
                                   <details><summary>補充病程、PE 變化或今日 Plan 調整（選填）</summary><textarea id="daily-history" rows="4" placeholder="請標明日期及已確認的變化。入院次日沿用入院治療計畫，之後沿用前一日病程。"></textarea></details>
@@ -5384,8 +5384,8 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
                                 weekly_out = gr.Textbox(label="Cumulative Weekly Summary", lines=25, elem_classes=["clinical-autosave-field"])
 
                             with gr.Tab("Discharge Note"):
-                                discharge_import_btn = gr.Button("Import latest Progress Note / 自動帶入", elem_id="his-discharge-import", variant="secondary")
-                                gr.HTML('<div id="his-discharge-client-status" role="status" aria-live="polite">由 Portal 最新病程帶入日期及原文（請核對實際出院日期）；需 Connector V0.8.15。</div>')
+                                discharge_import_btn = gr.Button("Import discharge-day Progress Note / 帶入出院日病程", elem_id="his-discharge-import", variant="secondary")
+                                gr.HTML('<div id="his-discharge-client-status" role="status" aria-live="polite">請先選擇下方出院日期，再帶入當天的 Progress Note。需 Connector V0.8.35。</div>')
                                 discharge_weekly = gr.Textbox(label="All weekly summaries (optional)", lines=15, elem_classes=["clinical-autosave-field"])
                                 discharge_events = gr.Textbox(label="Final week events & timeline", lines=10, elem_id="his-discharge-events", elem_classes=["clinical-autosave-field"])
                                 discharge_date_box = gr.Textbox(label="Discharge Date（YYYY/MM/DD）", lines=1, elem_id="his-discharge-date", elem_classes=["clinical-autosave-field"])
@@ -5719,7 +5719,7 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
     )
     weekly_clear.click(lambda: empty_weekly(), outputs=[weekly_week_range, weekly_assessment, weekly_lab, weekly_exam, weekly_prev, weekly_out])
 
-    discharge_import_btn.click(fn=None, inputs=None, outputs=None, js="""() => { const el=document.getElementById('his-discharge-client-status'); if(el) el.textContent='未偵測到支援此功能的 Connector，請更新至 V0.8.15 並重新整理 Workspace。'; return []; }""", queue=False)
+    discharge_import_btn.click(fn=None, inputs=None, outputs=None, js="""() => { const el=document.getElementById('his-discharge-client-status'); if(el) el.textContent='未偵測到支援此功能的 Connector，請更新至 V0.8.35 並重新整理 Workspace。'; return []; }""", queue=False)
     discharge_copy.click(copy_weekly_to_discharge, inputs=[weekly_out], outputs=[discharge_weekly])
     discharge_btn.click(
         guarded(discharge_note, workspace=True, soft_fail=3),
