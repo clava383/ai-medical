@@ -3898,7 +3898,7 @@ def stage1_auto_copy(stage1_values, previous_stage1, current_stage2, checklist, 
 
 def generation_stamp(prompt, request, *values):
     # Only fingerprints are retained. Changing the prompt, model or edited output invalidates reuse.
-    fields=('v9.7.46',os.environ.get('OPENAI_MODEL','gpt-6.2-sol'),
+    fields=('v9.7.48',os.environ.get('OPENAI_MODEL','gpt-6.2-sol'),
             os.environ.get('OPENAI_REASONING_EFFORT','medium'),prompt,request,*values)
     digest=hashlib.sha256()
     for value in fields:
@@ -4032,6 +4032,37 @@ def repeat_tentative_diagnosis(result, active, underlying):
     return result.rstrip() + replacement.rstrip()
 
 
+def final_step(stage, operation, *args):
+    try:
+        return operation(*args)
+    except gr.Error:
+        raise
+    except Exception as exc:
+        kind = type(exc).__name__
+        code = getattr(exc, "code", None)
+        reason = code if kind == "RateLimitError" and code in ("insufficient_quota", "rate_limit_exceeded") else ""
+        print("Workspace callback failed: admission_stage2", kind, stage, reason)
+        if stage == "AI":
+            hint = {
+                "APITimeoutError": "等待 AI 回覆逾時，請稍後重試。",
+                "APIConnectionError": "無法連線到 AI 服務，請稍後重試。",
+                "RateLimitError": "AI 服務限制請求，請稍後重試或請管理者查核額度。",
+                "AuthenticationError": "AI 服務驗證失敗，請管理者檢查設定。",
+                "BadRequestError": "AI 服務拒絕請求，請管理者檢查模型設定及輸入長度。",
+            }.get(kind, "AI 請求未完成，請稍後重試。")
+            if reason == "insufficient_quota":
+                hint = "API 可用額度不足，請管理者檢查餘額與用量上限後再生成。"
+            elif reason == "rate_limit_exceeded":
+                hint = "API 請求或文字用量超過速率限制，請稍後再試，若持續發生請查核模型限制。"
+        elif stage == "儲存":
+            hint = "儲存結果未確認，請先保留畫面並核對 Case，避免重複生成。"
+        elif stage == "顯示":
+            hint = "已儲存，但畫面更新失敗。請先保留輸入再重新開啟 Case。"
+        else:
+            hint = "整理 AI 回覆時發生錯誤，未覆蓋原有輸出。"
+        raise gr.Error(f"Final Admission（{stage}／{kind}）{hint}") from None
+
+
 def admission_stage2(username, case_id, chief_complaint, admission_purpose, history_text, outpatient_notes, emergency_notes, consult_notes, timeline_text, labs, treatment_records, additional_history, pe_findings, extra_data, admission_date, diagnosis_text, visible_output=None):
     case = require_case(username, case_id)
 
@@ -4119,17 +4150,19 @@ Manual diagnosis seed / editable diagnosis:
     request=user_input+"\nRenderer schema (keys/slots):\n"+json.dumps(schema_context,ensure_ascii=False)
     if unchanged_generation(StayRecords(case).admission,generation_stamp(FINAL_JSON_PROMPT,request,visible_output),visible_output):
         return gr.skip(),gr.skip(),gr.skip()
-    raw=ask_model(FINAL_JSON_PROMPT,request)
+    raw=final_step("AI", ask_model, FINAL_JSON_PROMPT, request)
     try:
         structured = parse_json_response(raw)
         if not isinstance(structured, dict): raise ValueError("final JSON must be object")
         if confirmed_pe and re.fullmatch(r"\s*(?:(?:physical examination|PE)\s*[:：=]?\s*)?(?:grossly normal|normal|unremarkable|within normal limits)[.\s]*", confirmed_pe, re.I):
             structured["objective_pe_normal"] = True
-        result, sections = render_final_admission(structured, case, chief_complaint or "", admission_purpose or "", diagnosis_text, forced_admission_date, stays, bool(confirmed_pe), labs)
+        result, sections = final_step("排版", render_final_admission, structured, case, chief_complaint or "", admission_purpose or "", diagnosis_text, forced_admission_date, stays, bool(confirmed_pe), labs)
+    except gr.Error:
+        raise
     except (ValueError, TypeError, KeyError) as exc:
         raise gr.Error("Final Admission 結構格式不完整，未覆蓋既有輸出。請重試。") from exc
 
-    updated = update_case(
+    updated = final_step("儲存", update_case,
         username,
         case_id,
         lambda c: c["admission"]["stage2"].update(
@@ -4156,7 +4189,7 @@ Manual diagnosis seed / editable diagnosis:
         ),
     )
     auto_or_history = history_text or updated["admission"]["stage1"].get("history_text", "")
-    return result, patient_summary_md(updated), auto_or_history
+    return result, final_step("顯示", patient_summary_md, updated), auto_or_history
 
 
 def handoff_summary(username, case_id, problem, assessment, plan):
@@ -5469,7 +5502,7 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
             register_status = gr.Markdown("")
 
     with gr.Column(visible=False, elem_id="clinical-workspace-panel") as app_panel:
-        gr.Markdown("# Clinical AI Workspace v9.7.46", elem_id="clinical-workspace-top")
+        gr.Markdown("# Clinical AI Workspace v9.7.48", elem_id="clinical-workspace-top")
         retrieval_bridge = gr.HTML(retrieval_marker(None))
         autosave_receipt = gr.Textbox(value="", visible=False, interactive=False)
         autosave_btn = gr.Button("Idle Save", elem_id="clinical-idle-save-trigger")
@@ -5607,17 +5640,6 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
                                     admission_copy_section = gr.Dropdown(choices=list(SECTION_HEADERS), value="Patient History", label="區段")
                                     admission_copy_text = gr.Textbox(label="區段文字（從目前完整草稿同步，請先核對）", lines=12, interactive=False, **copy_textbox_options())
 
-                            with gr.Tab("交班摘要"):
-                                handoff_problem = gr.Textbox(label="Problem", lines=6, elem_classes=["clinical-autosave-field"])
-                                handoff_assessment = gr.Textbox(label="Assessment", lines=6, elem_classes=["clinical-autosave-field"])
-                                handoff_plan = gr.Textbox(label="Plan", lines=6, elem_classes=["clinical-autosave-field"])
-
-                                with gr.Row():
-                                    handoff_btn = gr.Button("Generate Handoff Summary", elem_classes=["clinical-autosave-action"])
-                                    handoff_clear = gr.Button("Clear", elem_classes=["clinical-autosave-action"])
-
-                                handoff_out = gr.Textbox(label="交班摘要 Handoff Summary", lines=24, elem_classes=["clinical-autosave-field"])
-
                             with gr.Tab("Progress Note"):
                                 gr.Markdown("### Progress Note ｜每日病程")
                                 gr.HTML('''<div id="his-progress-orders-panel">
@@ -5700,6 +5722,17 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
                                     gr.Button("僅帶入影像報告", elem_id="his-discharge-images", variant="secondary")
                                     gr.Button("已核對，填入「出」並暫存", elem_id="his-discharge-save", variant="primary")
                                 gr.HTML('<div id="his-discharge-save-status" role="status" aria-live="polite"></div>')
+
+                            with gr.Tab("Handoff Summary"):
+                                handoff_problem = gr.Textbox(label="Problem", lines=6, elem_classes=["clinical-autosave-field"])
+                                handoff_assessment = gr.Textbox(label="Assessment", lines=6, elem_classes=["clinical-autosave-field"])
+                                handoff_plan = gr.Textbox(label="Plan", lines=6, elem_classes=["clinical-autosave-field"])
+
+                                with gr.Row():
+                                    handoff_btn = gr.Button("Generate Handoff Summary", elem_classes=["clinical-autosave-action"])
+                                    handoff_clear = gr.Button("Clear", elem_classes=["clinical-autosave-action"])
+
+                                handoff_out = gr.Textbox(label="Handoff Summary", lines=24, elem_classes=["clinical-autosave-field"])
 
                             with gr.Tab("OR Briefing"):
                                 or_history = gr.Textbox(label="Brief History（病史）", lines=6, elem_classes=["clinical-autosave-field"])
