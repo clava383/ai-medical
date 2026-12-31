@@ -3946,7 +3946,7 @@ def stage1_auto_copy(stage1_values, previous_stage1, current_stage2, checklist, 
 
 def generation_stamp(prompt, request, *values):
     # Only fingerprints are retained. Changing the prompt, model or edited output invalidates reuse.
-    fields=('v9.7.49',os.environ.get('OPENAI_MODEL','gpt-6.2-sol'),
+    fields=('v9.7.50',os.environ.get('OPENAI_MODEL','gpt-6.2-sol'),
             os.environ.get('OPENAI_REASONING_EFFORT','medium'),prompt,request,*values)
     digest=hashlib.sha256()
     for value in fields:
@@ -5099,6 +5099,18 @@ RETRIEVAL_GROUPS = (
     ("檢查 LAB", "exam", ("Lab", "Imaging", "EKG", "Pathology", "Endoscopy", "Others")),
 )
 RETRIEVAL_CSS = """
+#clinical-settings-tab-button {display:none!important}
+#clinical-batch:empty::before {content:"請確認 Connector 已連線且已啟用病歷匯入。"}
+.batch-main section {padding:18px;border:1px solid #64748b77;border-radius:12px;margin:16px 0}
+.batch-main h3 {font-size:1.18rem;margin-bottom:12px}
+.batch-dates {display:grid;grid-template-columns:1fr 2fr 1fr;gap:16px;margin:16px 0}
+.batch-dates article {background:#64748b1a;border-radius:10px;padding:14px;display:flex;gap:12px;flex-wrap:wrap}
+.batch-dates strong {width:100%;font-size:1.06rem}
+.batch-dates label {display:grid;gap:6px;flex:1;min-width:145px}
+.batch-dates input[type=date] {color:#f8fafc!important;background:#1e293b!important;color-scheme:dark;border:1px solid #64748b;border-radius:7px;padding:9px;width:100%;font-size:16px}
+.batch-main [data-stop]:disabled {display:none}
+@media(max-width:900px){.batch-dates{grid-template-columns:1fr}}
+
 #clinical-workspace-panel textarea:not([readonly]):not(:disabled) {
   overflow-y:auto!important; max-height:65vh; resize:vertical!important; touch-action:auto; user-select:text;
 }
@@ -5440,7 +5452,14 @@ WORKSPACE_CONTROLS_JS = r"""() => {
     button.title='儲存目前 Case（Save Workspace）';
     button.setAttribute('aria-label','儲存目前 Case');
     button.style.cssText='position:fixed;right:18px;bottom:72px;z-index:1000;min-width:88px;height:44px;padding:0 12px;border:1px solid #64748b;border-radius:22px;background:#334155;color:white;font-size:15px;font-weight:600;box-shadow:0 2px 8px #0003;cursor:pointer;display:none;';
-    document.body.append(button);
+    const settings=button.cloneNode(false);
+    settings.id='clinical-floating-settings';
+    settings.textContent='⚙ 設定';
+    settings.title='設定 Settings';
+    settings.setAttribute('aria-label','設定 Settings');
+    settings.style.bottom='18px';settings.style.right='74px';
+    settings.onclick=()=>{find('clinical-settings-tab-button')?.click();find('clinical-workspace-top')?.scrollIntoView();};
+    document.body.append(button,settings);
     const target=()=>{
       const host=find('clinical-manual-save'),summary=find('his-current-case'),panel=find('clinical-workspace-panel');
       const original=host?.matches('button')?host:host?.querySelector('button');
@@ -5470,6 +5489,9 @@ WORKSPACE_CONTROLS_JS = r"""() => {
     function update(){
       if(disposed)return;
       const original=target();
+      const show=visible(find('clinical-workspace-panel'));
+      const display=show?'block':'none';
+      if(settings.style.display!==display)settings.style.display=display;
       button.style.display=original?'block':'none';
       button.disabled=!original||original.disabled||original.getAttribute('aria-disabled')==='true';
       button.style.opacity=button.disabled?'0.55':'1';
@@ -5488,7 +5510,7 @@ WORKSPACE_CONTROLS_JS = r"""() => {
     window.addEventListener('resize',queue);
     window.__clinicalFloatingSave={
       saved(){clearTimeout(feedbackTimer);button.textContent='✓ 已儲存';feedbackTimer=setTimeout(()=>{button.textContent='💾 儲存';},1800);},
-      dispose(){disposed=true;observer.disconnect();window.removeEventListener('resize',queue);if(frame!==null)cancelAnimationFrame(frame);clearTimeout(feedbackTimer);button.remove();}
+      dispose(){disposed=true;observer.disconnect();window.removeEventListener('resize',queue);if(frame!==null)cancelAnimationFrame(frame);clearTimeout(feedbackTimer);button.remove();settings.remove();}
     };
     update();
     return [];
@@ -5550,14 +5572,14 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
             register_status = gr.Markdown("")
 
     with gr.Column(visible=False, elem_id="clinical-workspace-panel") as app_panel:
-        gr.Markdown("# Clinical AI Workspace v9.7.49", elem_id="clinical-workspace-top")
+        gr.Markdown("# Clinical AI Workspace v9.7.50", elem_id="clinical-workspace-top")
         retrieval_bridge = gr.HTML(retrieval_marker(None))
         autosave_receipt = gr.Textbox(value="", visible=False, interactive=False)
         autosave_btn = gr.Button("Idle Save", elem_id="clinical-idle-save-trigger")
 
         with gr.Tabs():
-            with gr.Tab("Workspace 工作區"):
-                gr.HTML('<div id="clinical-batch"></div>')
+            with gr.Tab("Workspace 工作區",render_children=True,elem_id="clinical-work-tab"):
+                gr.HTML('<div id="batch-progress-slot"></div>')
                 batch_context=gr.State(None)
                 batch_request=gr.Textbox(visible="hidden",interactive=True,elem_id="batch-request")
                 batch_reply=gr.Textbox(visible="hidden",interactive=False,elem_id="batch-reply")
@@ -5800,7 +5822,9 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
 
                                 or_out = gr.Textbox(label="OR Briefing", lines=30, elem_classes=["clinical-autosave-field"])
 
-            with gr.Tab("⚙ 設定 Settings"):
+            with gr.Tab("批次作業",render_children=True,elem_id="clinical-batch-tab"):
+                gr.HTML('<div id="clinical-batch"></div>')
+            with gr.Tab("⚙ 設定 Settings",elem_id="clinical-settings-tab"):
                 gr.Markdown("## Portal 病歷擷取設定\n各帳號獨立儲存；設定在下次匯入時生效。已儲存的 Case 不受影響。\n急診照會沿用最新一次急診有照會醫囑時才擷取的規則；急診關閉時一併關閉。\n本版不簡化或摘要病歷內容。")
                 gr.Markdown("向右拉長擷取範圍，最左側為 OFF（不擷取）。每條滑桿獨立設定，只能選擇既有九個時間級距。點選各分類標題可展開或收合。")
                 retrieval_control_map, retrieval_label_map = {}, {}
