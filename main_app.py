@@ -3946,7 +3946,7 @@ def stage1_auto_copy(stage1_values, previous_stage1, current_stage2, checklist, 
 
 def generation_stamp(prompt, request, *values):
     # Only fingerprints are retained. Changing the prompt, model or edited output invalidates reuse.
-    fields=('v9.7.50',os.environ.get('OPENAI_MODEL','gpt-6.2-sol'),
+    fields=('v9.7.51',os.environ.get('OPENAI_MODEL','gpt-6.2-sol'),
             os.environ.get('OPENAI_REASONING_EFFORT','medium'),prompt,request,*values)
     digest=hashlib.sha256()
     for value in fields:
@@ -5451,13 +5451,13 @@ WORKSPACE_CONTROLS_JS = r"""() => {
     button.id='clinical-floating-save';button.type='button';button.textContent='💾 儲存';
     button.title='儲存目前 Case（Save Workspace）';
     button.setAttribute('aria-label','儲存目前 Case');
-    button.style.cssText='position:fixed;right:18px;bottom:72px;z-index:1000;min-width:88px;height:44px;padding:0 12px;border:1px solid #64748b;border-radius:22px;background:#334155;color:white;font-size:15px;font-weight:600;box-shadow:0 2px 8px #0003;cursor:pointer;display:none;';
+    button.style.cssText='position:fixed;right:18px;bottom:126px;z-index:1000;min-width:88px;height:44px;padding:0 12px;border:1px solid #64748b;border-radius:22px;background:#334155;color:white;font-size:15px;font-weight:600;box-shadow:0 2px 8px #0003;cursor:pointer;display:none;';
     const settings=button.cloneNode(false);
     settings.id='clinical-floating-settings';
     settings.textContent='⚙ 設定';
     settings.title='設定 Settings';
     settings.setAttribute('aria-label','設定 Settings');
-    settings.style.bottom='18px';settings.style.right='74px';
+    settings.style.bottom='72px';
     settings.onclick=()=>{find('clinical-settings-tab-button')?.click();find('clinical-workspace-top')?.scrollIntoView();};
     document.body.append(button,settings);
     const target=()=>{
@@ -5572,7 +5572,7 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
             register_status = gr.Markdown("")
 
     with gr.Column(visible=False, elem_id="clinical-workspace-panel") as app_panel:
-        gr.Markdown("# Clinical AI Workspace v9.7.50", elem_id="clinical-workspace-top")
+        gr.Markdown("# Clinical AI Workspace v9.7.51", elem_id="clinical-workspace-top")
         retrieval_bridge = gr.HTML(retrieval_marker(None))
         autosave_receipt = gr.Textbox(value="", visible=False, interactive=False)
         autosave_btn = gr.Button("Idle Save", elem_id="clinical-idle-save-trigger")
