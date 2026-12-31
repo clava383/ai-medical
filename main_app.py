@@ -3898,7 +3898,7 @@ def stage1_auto_copy(stage1_values, previous_stage1, current_stage2, checklist, 
 
 def generation_stamp(prompt, request, *values):
     # Only fingerprints are retained. Changing the prompt, model or edited output invalidates reuse.
-    fields=('v9.7.45',os.environ.get('OPENAI_MODEL','gpt-6.2-sol'),
+    fields=('v9.7.46',os.environ.get('OPENAI_MODEL','gpt-6.2-sol'),
             os.environ.get('OPENAI_REASONING_EFFORT','medium'),prompt,request,*values)
     digest=hashlib.sha256()
     for value in fields:
@@ -5118,26 +5118,38 @@ def load_retrieval_settings(username):
         return validate_retrieval_settings(obj["retrieval"])
 
 
-def retrieval_marker(settings):
-    # Only non-sensitive enumerated values are exposed to the registered connector.
+def resident_number(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9]*", value.strip()):
+        raise gr.Error("員編只能填入數字，或留空不帶入。")
+    return value.strip()
+
+
+def retrieval_marker(settings, staff=""):
     if settings is None:
         return "<span id='his-retrieval-config' data-state='unavailable'></span>"
     safe = validate_retrieval_settings(settings)
     import html
     encoded = html.escape(json.dumps(safe, separators=(",", ":")), quote=True)
-    return f'<span id="his-retrieval-config" data-state="ready" data-version="1" data-settings="{encoded}"></span>'
+    return f'<span id="his-retrieval-config" data-state="ready" data-version="1" data-staff="{resident_number(staff)}" data-settings="{encoded}"></span>'
 
 
 def retrieval_ui_values(username):
     try:
-        settings = load_retrieval_settings(username)
-        return (*slider_outputs(settings), *slider_labels(settings), retrieval_marker(settings if username else None), "已載入個人設定。" if username else "")
+        with RETRIEVAL_LOCK:
+            path = retrieval_settings_path(username) if username else None
+            obj = json.loads(path.read_text(encoding="utf-8")) if path and path.exists() else {}
+            staff = resident_number(obj.get("staff", ""))
+            settings = validate_retrieval_settings(obj["retrieval"]) if obj or (path and path.exists()) else dict(RETRIEVAL_DEFAULTS)
+        return (*slider_outputs(settings), *slider_labels(settings), retrieval_marker(settings if username else None, staff), staff, "已載入個人設定。" if username else "")
     except Exception:
         # Never silently broaden retrieval when a stored preference is unreadable.
-        return (*slider_outputs(RETRIEVAL_DEFAULTS), *slider_labels(RETRIEVAL_DEFAULTS), retrieval_marker(None), "設定讀取失敗。請儲存新的設定或恢復預設值後再匯入。")
+        return (*slider_outputs(RETRIEVAL_DEFAULTS), *slider_labels(RETRIEVAL_DEFAULTS), retrieval_marker(None), "", "設定讀取失敗。請儲存新的設定或恢復預設值後再匯入。")
 
 
 def save_retrieval_settings(username, *values):
+    staff = resident_number(values[-1]) if len(values) == len(RETRIEVAL_DEFAULTS)+1 else None
+    if staff is not None:
+        values = values[:-1]
     if len(values) != len(RETRIEVAL_DEFAULTS):
         raise gr.Error("擷取設定欄位不符。")
     settings = validate_retrieval_settings(dict(zip(RETRIEVAL_DEFAULTS, (slider_code(v) for v in values))))
@@ -5150,6 +5162,9 @@ def save_retrieval_settings(username, *values):
             previous = {}
         if not isinstance(previous, dict):
             previous = {}
+        if staff is None:
+            staff = resident_number(previous.get("staff", ""))
+        previous["staff"] = staff
         previous["retrieval"] = settings
         tmp = path.with_name("settings." + uuid.uuid4().hex + ".tmp")
         try:
@@ -5157,7 +5172,7 @@ def save_retrieval_settings(username, *values):
             os.replace(tmp, path)
         finally:
             tmp.unlink(missing_ok=True)
-    return (*slider_outputs(settings), *slider_labels(settings), retrieval_marker(settings), "已儲存個人擷取設定。下次匯入／重新擷取生效。")
+    return (*slider_outputs(settings), *slider_labels(settings), retrieval_marker(settings, staff), staff, "已儲存員編與個人擷取設定。下次匯入／重新擷取生效。")
 
 
 def reset_retrieval_settings(username):
@@ -5454,7 +5469,7 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
             register_status = gr.Markdown("")
 
     with gr.Column(visible=False, elem_id="clinical-workspace-panel") as app_panel:
-        gr.Markdown("# Clinical AI Workspace v9.7.45", elem_id="clinical-workspace-top")
+        gr.Markdown("# Clinical AI Workspace v9.7.46", elem_id="clinical-workspace-top")
         retrieval_bridge = gr.HTML(retrieval_marker(None))
         autosave_receipt = gr.Textbox(value="", visible=False, interactive=False)
         autosave_btn = gr.Button("Idle Save", elem_id="clinical-idle-save-trigger")
@@ -5720,6 +5735,7 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
                             retrieval_control_map[key] = control
                             retrieval_label_map[key] = caption
                             control.change(fn=None, inputs=[control], outputs=[caption], js="(v) => ['**' + " + json.dumps(RETRIEVAL_SLIDER_LABELS, ensure_ascii=False) + "[v] + '**']", queue=False)
+                staff_input = gr.Textbox(label="員編", placeholder="僅限數字，留空保留院方住院醫師欄位", interactive=True)
                 retrieval_controls = [retrieval_control_map[k] for k in RETRIEVAL_DEFAULTS]
                 retrieval_labels = [retrieval_label_map[k] for k in RETRIEVAL_DEFAULTS]
                 gr.Markdown("LAB 與 Culture 共用時間範圍（預設 6 個月）。Others 不會自動新增尚未支援的報告格式。設定為不擷取即略過該類。請先儲存設定，再開始匯入。")
@@ -5728,8 +5744,8 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
                     retrieval_reset = gr.Button("Reset to Default / 恢復預設並儲存")
                 retrieval_status = gr.Markdown("")
 
-    retrieval_outputs = [*retrieval_controls, *retrieval_labels, retrieval_bridge, retrieval_status]
-    retrieval_save.click(guarded(save_retrieval_settings, soft_fail=len(retrieval_outputs)+1), inputs=[browser_session, user_state, *retrieval_controls], outputs=[*retrieval_outputs, session_status], concurrency_limit=1)
+    retrieval_outputs = [*retrieval_controls, *retrieval_labels, retrieval_bridge, staff_input, retrieval_status]
+    retrieval_save.click(guarded(save_retrieval_settings, soft_fail=len(retrieval_outputs)+1), inputs=[browser_session, user_state, *retrieval_controls, staff_input], outputs=[*retrieval_outputs, session_status], concurrency_limit=1)
     retrieval_reset.click(guarded(reset_retrieval_settings, soft_fail=len(retrieval_outputs)+1), inputs=[browser_session, user_state], outputs=[*retrieval_outputs, session_status], concurrency_limit=1)
 
     # auth
