@@ -2260,6 +2260,54 @@ def create_case(username, mrn, name, age, sex, status_filter, keyword, ward_hint
     )
 
 
+def batch_capture(username, raw, context, selected, summary):
+    """Only return active identities on explicit request. No model or Portal writes."""
+    job = ""
+    skips = (gr.skip(),) * 49  # selector, sidebar preview and 47 load outputs
+    def reply(error="", values=skips, **data):
+        return (*values, context, json.dumps(dict(job=job, error=error, **data), ensure_ascii=False))
+    try:
+        packet = json.loads(raw)
+        job = str(uuid.UUID(packet["job"]))
+        if not HIS_RECORD_IMPORT_ENABLED:
+            return reply("病歷匯入未啟用")
+        action = packet["action"]
+        with CASE_DB_LOCK:
+            if action == "list":
+                context = (username, uuid.uuid4().hex)
+                rows = [dict(id=c["id"], mrn=c["mrn"], date=explicit_admission_date(
+                    StayRecords(c).admission.get("admission_date", "")).replace("/", "-"))
+                    for c in get_filtered_cases(username, "Active", "")]
+                return reply(rows=rows, key=context[1])
+            if not context or tuple(context) != (username, packet.get("key")):
+                return reply("清單已失效，請重新載入")
+            cid = packet["id"]
+            case = require_case(username, cid)
+            day = explicit_admission_date(StayRecords(case).admission.get("admission_date", "")).replace("/", "-")
+            if case["status"] != "active" or case["mrn"] != packet["mrn"] or not day or day != packet["date"]:
+                return reply("病例或入院日不符")
+            if action in ("weekly", "discharge"):
+                if selected != cid or summary.strip() != patient_summary_md(case).strip():
+                    return reply("病例版本已變更")
+                keys = ("week_range","assessment","lab","exam_results","previous_weekly") if action=="weekly" else ("discharge_date","final_events")
+                items = packet["values"]
+                if not isinstance(items,list) or len(items)!=len(keys) or not all(isinstance(v,str) for v in items) or not items[1].strip():
+                    return reply("未取得完整病程")
+                patch = dict(zip(keys,items))
+                for k,v in patch.items():
+                    old=case[action].get(k,case[action].get("events","") if k=="assessment" else "")
+                    if old and old.strip() and old!=v:
+                        return reply("已保留現有內容，請單筆核對")
+                update_case(username,cid,lambda c:c[action].update(patch),skip_unchanged=True)
+            elif action != "load":
+                return reply("不支援的作業")
+            values = load_selected_case(username,cid)
+            selector,preview,_ = sync_sidebar(username,"Active","",cid)
+            return reply(values=(selector,preview,*values), id=cid)
+    except Exception:
+        return reply("批次操作未確認，請核對病例及登入狀態")
+
+
 def load_selected_case(username, case_id):
     if not case_id: raise gr.Error("請先從左側選擇一個 Case。")
     case = touch_case_open(require_user(username), case_id)
@@ -3898,7 +3946,7 @@ def stage1_auto_copy(stage1_values, previous_stage1, current_stage2, checklist, 
 
 def generation_stamp(prompt, request, *values):
     # Only fingerprints are retained. Changing the prompt, model or edited output invalidates reuse.
-    fields=('v9.7.48',os.environ.get('OPENAI_MODEL','gpt-6.2-sol'),
+    fields=('v9.7.49',os.environ.get('OPENAI_MODEL','gpt-6.2-sol'),
             os.environ.get('OPENAI_REASONING_EFFORT','medium'),prompt,request,*values)
     digest=hashlib.sha256()
     for value in fields:
@@ -5502,13 +5550,18 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
             register_status = gr.Markdown("")
 
     with gr.Column(visible=False, elem_id="clinical-workspace-panel") as app_panel:
-        gr.Markdown("# Clinical AI Workspace v9.7.48", elem_id="clinical-workspace-top")
+        gr.Markdown("# Clinical AI Workspace v9.7.49", elem_id="clinical-workspace-top")
         retrieval_bridge = gr.HTML(retrieval_marker(None))
         autosave_receipt = gr.Textbox(value="", visible=False, interactive=False)
         autosave_btn = gr.Button("Idle Save", elem_id="clinical-idle-save-trigger")
 
         with gr.Tabs():
             with gr.Tab("Workspace 工作區"):
+                gr.HTML('<div id="clinical-batch"></div>')
+                batch_context=gr.State(None)
+                batch_request=gr.Textbox(visible="hidden",interactive=True,elem_id="batch-request")
+                batch_reply=gr.Textbox(visible="hidden",interactive=False,elem_id="batch-reply")
+                batch_run=gr.Button("Batch capture",visible="hidden",elem_id="batch-run")
                 with gr.Row(equal_height=False):
                     with gr.Column(scale=1, min_width=340):
                         status_filter = gr.Radio(
@@ -5918,6 +5971,20 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
             case_summary, his_import_status, saved_refresh_confirm, session_status],
     )
     selected_case_id.change(fn=lambda: (False, gr.update(interactive=False)), inputs=[], outputs=[saved_refresh_confirm, saved_refresh_apply], queue=False)
+    batch_run.click(
+        guarded(batch_capture,workspace=True,soft_fail=52),
+        inputs=[browser_session,user_state,workspace_user_state,batch_request,batch_context,selected_case_id,case_summary],
+        outputs=[case_selector,case_list_preview,
+            selected_case_id, case_summary,
+            chief1, purpose1, history1, outpatient1, emergency1, consult1, labs1, treatment1, timeline1, output1,
+            chief2, purpose2, history2, outpatient2, emergency2, consult2, timeline2, labs2, treatment2, add_hist, pe2, extra2, admission_date2, diagnosis2, output2,
+            weekly_week_range, weekly_assessment, weekly_lab, weekly_exam, weekly_prev, weekly_out,
+            discharge_weekly, discharge_events, discharge_date_box, discharge_out,
+            or_history, or_meds, or_surgery, or_extra, or_out,
+            handoff_problem, handoff_assessment, handoff_plan, handoff_out,
+            case_status_message, batch_context,batch_reply,session_status],
+        show_progress="hidden", concurrency_limit=1,
+    )
     load_case_btn.click(
         guarded(load_selected_case, workspace=True, soft_fail=48, error_index=46),
         inputs=[browser_session, user_state, workspace_user_state, case_selector],
