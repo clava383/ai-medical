@@ -3898,7 +3898,7 @@ def stage1_auto_copy(stage1_values, previous_stage1, current_stage2, checklist, 
 
 def generation_stamp(prompt, request, *values):
     # Only fingerprints are retained. Changing the prompt, model or edited output invalidates reuse.
-    fields=('v9.7.38',os.environ.get('OPENAI_MODEL','gpt-6.2-sol'),
+    fields=('v9.7.39',os.environ.get('OPENAI_MODEL','gpt-6.2-sol'),
             os.environ.get('OPENAI_REASONING_EFFORT','medium'),prompt,request,*values)
     digest=hashlib.sha256()
     for value in fields:
@@ -4302,7 +4302,14 @@ def render_progress(fields, diagnosis, baseline, data, admission, day):
         if key=='Plan':
             value=value or re.sub(r'(?m)^(?:Admission|Progress) \d{4}/\d\d/\d\d\n','',baseline.get('plan',''))
         else:
-            value=dated(baseline.get(key.lower(),''),value)
+            old=baseline.get(key.lower(),'')
+            required=key in ('lab','Abx','culture','O2','Image','PE')
+            # Empty placeholders from yesterday are not dated clinical findings.
+            if required and (old.strip().lower()=='nil' or
+                             key=='lab' and re.fullmatch(r'(?i)WBC\s*/\s*Hb\s*/\s*Plt\s*[:：]?\s*(?:nil)?',old)):
+                old=''
+            value=dated(old,value)
+            if not value and required: value='nil'
         if not value and key!='Plan': continue
         heading='【Plan】' if key=='Plan' else '['+key+']'
         blocks.append((heading+'\n'+value).rstrip())
@@ -5365,7 +5372,7 @@ with gr.Blocks(title="Clinical AI Workspace", **({} if _STYLE_AT_LAUNCH else _ST
             register_status = gr.Markdown("")
 
     with gr.Column(visible=False, elem_id="clinical-workspace-panel") as app_panel:
-        gr.Markdown("# Clinical AI Workspace v9.7.38", elem_id="clinical-workspace-top")
+        gr.Markdown("# Clinical AI Workspace v9.7.39", elem_id="clinical-workspace-top")
         retrieval_bridge = gr.HTML(retrieval_marker(None))
         autosave_receipt = gr.Textbox(value="", visible=False, interactive=False)
         autosave_btn = gr.Button("Idle Save", elem_id="clinical-idle-save-trigger")
